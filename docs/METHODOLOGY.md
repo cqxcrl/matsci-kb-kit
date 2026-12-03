@@ -15,13 +15,13 @@
 
 ## 一、库的骨架
 
-| 目录 | 层 | 职责 |
-|---|---|---|
-| `wiki/` | 知识层 | `concepts/` `entities/` `sources/` `topics/` `outputs/` `experiments/` ＋ 根下元文件 `index.md` `tags.md` `log*.md` ＋ `.index/`（派生，可重建） |
-| `raw/` | 资料层 | `pdf/`（含 `si/`）`text/`（全文提取）`clippings/` `assets/` `notes/`（运行产物） |
-| `tools/` | 工具层 | `kb.py` 统一入口；`kb_*` 检索、`qc_*` 质检、`lit_*` 文献获取 |
+| 目录          | 层   | 职责                                                                                                                                |
+| ----------- | --- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `wiki/`     | 知识层 | `concepts/` `entities/` `sources/` `topics/` `outputs/` `experiments/` ＋ 根下元文件 `index.md` `tags.md` `log*.md` ＋ `.index/`（派生，可重建） |
+| `raw/`      | 资料层 | `pdf/`（含 `si/`）`text/`（全文提取）`clippings/` `assets/` `notes/`（运行产物）                                                                 |
+| `tools/`    | 工具层 | `kb.py` 统一入口；`kb_*` 检索、`qc_*` 质检、`lit_*` 文献获取                                                                                     |
 | `projects/` | 工程层 | 可选：与知识层分离的写作 / 工程；项目卡 `projects/*/sources/` 可进检索层 |
-| `_archive/` | 归档层 | **只移不删**，登记册 `_archive/README.md` |
+| `_archive/` | 归档层 | **只移不删**，登记册 `_archive/README.md`                                                                                                 |
 
 **库根只允许**：上表 5 目录 ＋ 基础设施（`.obsidian/` `.git/` `.claude/` `.dsh/` `.claudian/` `.qc/`）
 ＋ `_scratch/` ＋ 根文件（`CLAUDE.md`、`*.base`）。**不得为新流程开新目录**：
@@ -99,6 +99,9 @@ sources:
 ### Query（查询）
 
 简单事实 `kb.py ask --strategy simple`；比较/机制/争议/多子问题 `--strategy agentic`；不确定 `auto`。
+agentic 默认启用**按意图调整预算**（`--no-adaptive` 关闭）、**图扩展 auto**（仅多跳/关系意图；
+`--graph-policy always|never` 覆盖）与**L1/L2 页面召回 auto**（争议 hybrid、其余 bm25；尾延迟敏感用 `auto_fast`；
+`--page-mode` 覆盖）；评测基线用 `gold_v3`（100 条）。
 读候选与 L2/L3 原文定位后综合作答，附 `[[页面]]` 与必要行号；有长期价值 → 问是否存 `wiki/outputs/`。
 **只有全貌浏览才读 `wiki/index.md`**。完整协议（分层、多跳、自适应深度）见技能 `kb-query`。
 
@@ -127,8 +130,21 @@ sources:
   改为重定向到文件 ＋ `python -X utf8` 读取；**不要**改 `kb.py` 的编码。
 - **常驻服务**：多次检索前 `kb.py serve start --warm`；`serve status` / `stop`；
   `kb.py doctor --check-reranker` 检查索引新鲜度与真实精排加载。端点表见 `docs/TOOLS.md`。
-- **索引是派生数据**：`index build`（秒级，改页后必跑）/ `index embed`（语义）/ `index corpus`（原文块）；
-  `doctor` 检查页面集合、同名哈希与语料哈希。
+- **只读 MCP 接口**：`python tools/kb_mcp_server.py`（stdio，零依赖，12 工具，**无写工具**）：
+  `kb_health` / `kb_search` / `kb_get_page` / `kb_route` / `kb_agentic` / `kb_corpus` /
+  `kb_methods` / `kb_param_windows` / `kb_exp_evidence` / `kb_verify_quote` / `kb_graph` / `kb_resolve`。
+  路径门禁只允许 `wiki/`、`projects/` 的 `.md`；Claude Code 用户级 MCP 名 `matsci-kb`，
+  TokenWorks bundle `@local/matsci-kb-mcp`。自检与安全分级见 `tools/_README.md`。
+  ⚠️ 插件缓存里的 `mcp/server.py` 是**部署副本**（Qoder 插件升级会覆盖）；能力改动先落库内
+  `tools/kb_mcp_server.py`，插件补丁留 `.bak-YYYYMMDD` 并在升级后复查 `--list-tools`。
+- **索引是派生数据**：`index build`（秒级，改页后必跑）/ `index embed`（语义）/ `index corpus`（原文块）
+  / `index chunk-embed`（块级稠密，L3 默认所需）；`doctor` 检查页面集合、同名哈希、语料哈希与块级稠密索引。
+  ⚠️ 2026-11-20 起 L3 默认 `hybrid_rerank`（BGE-M3 + 标题前缀，46,568 块 / 1024 维 / ~190 MB）；
+  缺块索引时 `kb.py ask` 会明确报错，先跑 `index chunk-embed`；低层 `kb.py corpus` 默认仍 `bm25`。
+- **检索能力（2026-11-20）**：L3 默认 `hybrid_rerank`（BGE-M3 + 标题前缀块稠密 + CrossEncoder）；
+  L1/L2 默认 `--page-mode auto`（争议 hybrid、其余 bm25；尾延迟敏感用 `auto_fast`）；
+  agentic 默认自适应预算 + `--graph-policy auto`（仅多跳/关系意图）。
+  评测入口 `python tools/kb.py eval`，默认 `projects/your-project/eval/gold_v3.json`（100 条）。
 - **断言「库内无 X」必跑** `python tools/kb_where.py "X"`：跨四目录、**逐目录报命中数**。
   写明检索范围 ≠ 范围完备。
 - **项目卡已进检索层**，但 lint/stats 的口径不同（lint 只数 wiki 页），引用时说明用哪个口径。
@@ -194,6 +210,16 @@ sources:
 - **校验器纪律**（细则技能 `kb-lint`，含 E4 豁免与 `_HEDGE_PAT`）：正则/计数判定须能对已知答案反算、夹具含正反例、每坑追加回归夹具、修前记基线修后逐类解释。
 - **`authors` 三重校验**：`safe_load` 通过 ＋ 值为 list ＋ 每项无结构破坏字符；**撇号不是脏值**。
 - **批次文件**：动 `batches_v2.json` / `batch_done.json` 前先确认格式版本（技能 `kb-ingest-batch`）。
+- **L3 块级索引门禁（2026-11-20）**：`index corpus` 后必须 `index chunk-embed`；dense 索引缺失/过期时
+  `doctor` FAIL、`kb.py ask` 明确报错——**不要静默回退 BM25**。改 raw 语料后按影响面重建。
+- **评测报告落点**：`projects/your-project/eval/reports/`，**不要落 `raw/notes/`**——那里在语料索引范围内，
+  写报告会让语料索引立刻“缺文件”，下一次评测被新鲜度门禁拒绝。
+- **模型加载/冷启动**：`torch 2.11.0+cu128`（RTX 3060）；语义/块稠密/CrossEncoder 默认只读本地缓存，
+  首次下载分别用 `MATSCI_ST_ALLOW_DOWNLOAD=1` / `MATSCI_CHUNK_ALLOW_DOWNLOAD=1` /
+  `MATSCI_RERANKER_ALLOW_DOWNLOAD=1`。CLI 首次查询约 25 s；多次检索先 `kb.py serve start --warm`。
+- 🔴 **评测与 warm 服务互斥（6 GB 显存）**：`serve --warm` 与 `kb.py eval` 各加载一套模型，
+  实测两套占满 **5.66/6.14 GiB**；并跑会卡死且评测结果作废。顺序固定：`serve stop` →
+  `nvidia-smi` 确认显存回落 → 评测 → `serve start --warm`；不要把并跑延迟当基线。
 
 ## 七、细则索引
 
@@ -203,6 +229,7 @@ sources:
 | 文献发现→下载→建卡全链、SI 判定全表 | 技能 `lit-watch` §B″ |
 | 浏览器兜底下载 | 技能 `lit-browser-fetch` |
 | 检索协议（分层/多跳/自适应深度） | 技能 `kb-query` |
+| 检索评测/回归（gold v3 100 条） | `tools/kb_eval.py` ＋ `projects/your-project/eval/README.md` |
 | lint 扩展族与校验器纪律 | 技能 `kb-lint` |
 | QC 核查循环 / 审稿—修改循环 | 技能 `kb-qc-loop` / `kb-review-cycle` |
 | 批次 ingest 与版本兼容 | 技能 `kb-ingest-batch` |

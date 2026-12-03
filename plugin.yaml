@@ -1,7 +1,7 @@
 _generated_by: build/build_plugin.py
 _note: 本插件是由源知识库过滤+去个人化生成的派生数据；真源不在此仓库。
-source_commit: 61b947df257b61aea16e02a30eff5bf0b79c2ab9
-built_at: '2026-11-18T15:49:50'
+source_commit: 0a1473deeba126b3df1af06d074010da39c1f137
+built_at: '2026-12-03T13:54:35'
 note: 生成物请勿手改；改真源后重跑 build_plugin.py。
 tools:
 - tools/caj_to_pdf.py
@@ -10,14 +10,19 @@ tools:
 - tools/kb_agentic.py
 - tools/kb_backlinks.py
 - tools/kb_build_index.py
+- tools/kb_chunk_dense.py
 - tools/kb_cite.py
 - tools/kb_corpus.py
 - tools/kb_dois.py
+- tools/kb_eval.py
+- tools/kb_eval_compare.py
 - tools/kb_graph.py
+- tools/kb_intent.py
 - tools/kb_lib.py
 - tools/kb_lint.py
 - tools/kb_lint_deep.py
 - tools/kb_manifest.py
+- tools/kb_mcp_server.py
 - tools/kb_rag.py
 - tools/kb_route.py
 - tools/kb_search.py
@@ -26,7 +31,9 @@ tools:
 - tools/kb_serve.py
 - tools/kb_stats.py
 - tools/kb_tags.py
+- tools/kb_terms.py
 - tools/kb_toolcheck.py
+- tools/kb_verify_answer.py
 - tools/kb_where.py
 - tools/lit_batch.py
 - tools/lit_browser_fetch.py
@@ -78,27 +85,34 @@ tools:
 tool_sha256:
   tools/caj_to_pdf.py: cc21948c2c0db7ce39fe79468f1b20f632237b88dc63622b3913925c9ad7450c
   tools/journals-multidisciplinary.yaml: b0d52afe5f40d164142201deaacc235d4baec56a63ce1c48744368f162ebe414
-  tools/kb.py: 44fe2e322ba592249d5aa1fb70c1c3c2e658f014121da326710f0d714f49f7d6
-  tools/kb_agentic.py: a031cce47ec7bbae99b2ed88ee457231891c7b8bb995152c6de0089067eb3bf1
+  tools/kb.py: 9fddc7d3ae1402a4153b73b4155d029546e3d743a6262c198d910ea0ef28d1ef
+  tools/kb_agentic.py: e1e3e432586a18b223025311518a9e3690333056bc5c6df419623bbb606b4dd4
   tools/kb_backlinks.py: a5656585e35656f14436041fc525aa9a53450afc599364edb02b65c8d0ba26bd
   tools/kb_build_index.py: 25abe9436e55542088b89bf20346d066719bbc42905e0bd83524dbc8419e5bad
+  tools/kb_chunk_dense.py: d3f784a0b8348c1cae82a2e354e662c24b10f5bfa0014f60f797d3512e1df662
   tools/kb_cite.py: 1e202c177567f39160fc99d7868ff35684e0197ccdac041e69b259d82877d0f3
-  tools/kb_corpus.py: 24c5bdaf1036b6d2989f7e34b82fed722da7951733c50fafc12d958b7671f5f9
+  tools/kb_corpus.py: ad67414b25641032e05cb62abfee9a1cd71185779bd41f8828fdd4cce142137e
   tools/kb_dois.py: f758098a8c2a63fa9f48af4a213cab8eba449c627de0e2d321cd0d38ff2861bd
+  tools/kb_eval.py: 275e4179079db068a45ceed15fdfb031d19a91f99062dd292a5f611d81ec0ec7
+  tools/kb_eval_compare.py: 2eafca3c29736748c332b562c70915c241216a6477c1dd1420f4fc55984ccc4b
   tools/kb_graph.py: e2c330024cd38cb69d7d18224827b4ffb65479575f5b2577bea216e73c254707
+  tools/kb_intent.py: 324bd628b51c631fad46d367ee192bbe82aa6ff0b719baf1581b1358e4f45f2b
   tools/kb_lib.py: 46c478f9770b4fed60b0acd12c8cb63dcfb4a67ae903df848b75933fe5033c4d
   tools/kb_lint.py: a6febaf3962b651fe140c252bf3b75bd7c9275b810e8517df5c2ab68053104ee
   tools/kb_lint_deep.py: 40125553419528af7aeaec8c319c84a202f6234f7472fbddec9d350f9148b1fa
-  tools/kb_manifest.py: 05b53017e2995ed43cccba4158a69fc9942e962c37b0ad4c491e73de34a42b5d
+  tools/kb_manifest.py: 0de6359960156b57527f4558d48c2b16a854ab83ef34ccd8a3547865b64d985b
+  tools/kb_mcp_server.py: f3b3cede683c11073f1f4ed8027d02c5da39691c870c52de9662f16314a6fa3f
   tools/kb_rag.py: 75220100a5517d65470d8046fde7a756b7d6aba2c805de88a36ab687c4478507
-  tools/kb_route.py: adbc60408cc09555b9404ef0ab1ddc1cebb5a71a5bf762dee96c2e81d29eae82
+  tools/kb_route.py: 3e71af040a3d1b0f78c50902f404d71527aab2113843c6c87aa387ba1f8d2c18
   tools/kb_search.py: a18837dda72c3ff4dfbadc72e3976a25648f0212db80264abfc0fe24bbf1b362
   tools/kb_selftest.py: 766c505526a62498f52b2c3e07b73f03d7ef0941b562e739870676601d76825d
-  tools/kb_semantic_search.py: 4f4352e4ae9b6a2d7c0cc0551565d1e89dec389c65ff9ed9ba0c14c46be081f9
-  tools/kb_serve.py: b8a41266f1a29947161b515fd988bf720b21ad853ea52594ab61d6066a4b913e
+  tools/kb_semantic_search.py: 80a3616d7243ba65a4ee7288db17372af5f7a9d6f881886fe318a7337880c9aa
+  tools/kb_serve.py: 6a88ac4dae26d838f1ef65d6b5bb43062bf4de5a190dfce75195203b57f1f297
   tools/kb_stats.py: 21babd8936525ddc97cf010a54f20353ea16e77321749899223dd3b7cc40ad78
   tools/kb_tags.py: e95ed986621a2e61e7286a916bf86454123a6d25b523049cebd7e7cbe7690b17
+  tools/kb_terms.py: 0c5b7a2fd9e0e49e46200fdf276eb4e8745fd23b348afbd75210b7ac83b87989
   tools/kb_toolcheck.py: 2c19dd07083e7ccab014cea3aeeb118060a623c1c7fcbe3e538a92e23c81de9f
+  tools/kb_verify_answer.py: f42d0d0c67c427bc33697cc99f39f4a1d612473e58d6544dfef256d707912474
   tools/kb_where.py: cc36de5ba266cce04d65902094143fceef0410c28131c91ca8d1ba81a2f8607b
   tools/lit_batch.py: 5b880eb35a1c527924eaf1e58473a6ae76ca7f3967bcfd9c9e38a999ecb9ee04
   tools/lit_browser_fetch.py: 1efcf332d045ea0b30c850f0c6315d6a8c448a9c2e6cafacfeea2495c0012fd3

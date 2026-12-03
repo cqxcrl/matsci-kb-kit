@@ -37,6 +37,62 @@ Agentic 模式是有界的**证据检索器**：默认最多 6 步，支持外�
 留意 `signal.top_score` 与 `low_confidence`：**BM25 没有分数下限，任何查询都会凑满 k 条**；
 普遍低分应视为**知识空白**，而不是硬答。
 
+## L3 块级检索模式（2026-11-20）
+
+L3 的 raw 全文大多是英文，中文 query 直接 BM25 会漏。`kb_corpus` 默认启用
+`kb_terms` 中文→英文学术术语扩展（只追加、不改原 query；元素符号 + “掺杂”自动映射为
+`vanadium-doped` 等）。2026-11-20 在 50 条 gold v2 上的最终结果：
+
+- BM25 + 术语扩展：块 R@8 0.600 / MRR 0.330；
+- **BGE-M3 + 标题前缀的 `hybrid_rerank`：块 R@8 0.667 / MRR 0.436**，已设为 `kb.py ask/route`
+  的 L3 默认；route p50 1.19 s、agentic p50 3.31 s（5–15 s 内）。
+
+```bash
+python tools/kb.py ask "<复杂问题>" --strategy agentic            # 默认 hybrid_rerank
+python tools/kb.py ask "<问题>" --corpus-mode bm25                # 精确词法/快速排查
+python tools/kb.py corpus "<查询>" -k 8                           # 低层 corpus 默认 bm25+术语扩展
+python tools/kb.py corpus "<查询>" --mode hybrid_rerank           # 显式块级混合+精排
+```
+
+⚠️ `hybrid_rerank` 需先 `python tools/kb.py index chunk-embed`（当前索引 46,568 块 / BGE-M3 1024 维 /
+190.7 MB / 标题+正文 / 512 token）。缺索引时 `kb.py ask` 会明确报错，不会静默退回 BM25。
+CLI 首次查询含模型加载约 25 s；`python tools/kb.py serve start --warm` 后热态 1–5 s。
+CUDA 已装（torch 2.11.0+cu128 / RTX 3060 6 GB）；CPU 下 hybrid 约 13.5 s，不建议默认。
+
+## 自适应预算与图扩展（2026-11-20）
+
+`kb.py ask` 默认启用**按意图调整 L1/L2/L3 预算**（`--no-adaptive` 可关闭）：
+
+- 比较：L1 6 / L2 8 / L3 6；
+- 机制：L1 5 / L2 8 / L3 8；
+- 争议：L1 5 / L2 8 / L3 10；
+- 数字/证据核验：L1 3 / L2 6 / L3 12；
+- 多跳：L1 6 / L2 8 / L3 6；
+- 多条命中时逐层取 max；未命中任何意图时回退 5/5/8。
+
+图扩展默认 `--graph-policy auto`：**只有明确多跳/关系意图才跑**（“从…到…”“推理链”“路径”“谁引用谁”），
+普通比较/机制不再空转。可显式 `--graph-policy always|never`；`--no-graph` 等价 never。
+机制/争议类页面召回弱时，优先用 `--no-adaptive` 对照，确认不是预算收窄造成的。
+
+## L1/L2 页面召回模式（2026-11-20）
+
+`kb.py ask/route` 默认 `--page-mode auto`：**争议类用 hybrid，其余用 bm25**。
+在 gold v3 的 mechanism+controversy（45 条）上：
+
+| 页面模式 | R@10 | MRR | nDCG@10 | p50 |
+|---|---:|---:|---:|---:|
+| bm25 | 0.456 | 0.837 | 0.513 | 1.18 s |
+| hybrid | 0.483 | 0.744 | 0.498 | 5.67 s |
+| **auto（争议 hybrid + 其余 bm25）** | **0.491** | **0.864** | **0.548** | **1.22 s** |
+| auto_fast（争议 bm25+扩展） | 0.474 | 0.848 | 0.529 | 1.43 s |
+
+- 机制类：bm25 最好；hybrid 反而降 nDCG。
+- 争议类：hybrid 显著最好（R 0.408→0.567、nDCG 0.456→0.610）；auto 只在争议题付这个成本。
+- `dense` 单路最差（R 0.366）；`hybrid_rrf` MRR 高但 recall/nDCG 低于 bm25。
+- 全量 100 条 auto：页面 R@10 0.618→0.633、nDCG 0.571→0.585；但争议题 p95 11.9 s，
+  尾延迟敏感用 `auto_fast`（p95 2.19 s）。
+- 显式覆盖：`--page-mode bm25|dense|hybrid_rrf|hybrid|auto_fast`；`--page-expand` 可让 L1/L2 也用中英术语扩展。
+
 ## 常驻服务与本地精排
 
 多次检索应使用常驻服务，避免每次进程重复初始化模型：

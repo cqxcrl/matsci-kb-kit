@@ -561,8 +561,8 @@ def check_corpus_freshness():
             "stale": stale, "changed": changed, "files": len(current)}
 
 
-def search(query, k=8, expand_alias=True):
-    """分块检索。返回 [{score, path, line_start, line_end, heading, snippet, ...}]。"""
+def _search_bm25(query, k=8, expand_alias=True):
+    """BM25 分块检索（原 search 实现；保持默认行为不变）。"""
     C = load_corpus()
     if not C:
         return []
@@ -620,6 +620,52 @@ def search(query, k=8, expand_alias=True):
             "si_status": c.get("ev_si_status", ""),
         })
     return out
+
+
+def search(query, k=8, expand_alias=True, mode="bm25", rerank=False, rerank_k=0,
+           expand_terms=True):
+    """分块检索：bm25 / dense / hybrid / hybrid_rerank。
+
+    · bm25：默认，保持旧行为；
+    · dense：块级多语稠密（kb_chunk_dense）；
+    · hybrid：BM25 + dense 的 RRF 融合；
+    · hybrid_rerank：融合后再用 CrossEncoder 精排（CPU 慢，CUDA 快）。
+    · expand_terms：中文 query 追加英文学术术语（kb_terms），修 L3 跨语言词法缺口；
+      只追加、不改原 query，可关。
+    · 索引缺失/过期/模型不符 → 明确报错，不静默退回 BM25。
+    """
+    mode = str(mode or "bm25").lower()
+    import kb_terms as T
+    q_terms = T.expand_query(query) if expand_terms else str(query or "")
+    if mode == "bm25" and not rerank:
+        return _search_bm25(q_terms, k=k, expand_alias=expand_alias)
+    if mode == "dense":
+        import kb_chunk_dense as D
+        return D.search(q_terms, k=k)
+    if mode not in ("bm25", "hybrid", "hybrid_rerank"):
+        raise ValueError("mode 必须是 bm25 / dense / hybrid / hybrid_rerank")
+    import kb_chunk_dense as D
+    bm = _search_bm25(q_terms, k=max(k * 4, 20), expand_alias=expand_alias)
+    de = D.search(q_terms, k=max(k * 4, 20))
+    want_rerank = bool(rerank) or mode == "hybrid_rerank"
+    if want_rerank:
+        top = max(k, int(rerank_k or max(k * 3, 20)))
+    else:
+        top = k
+    fused = D.fuse_rrf(bm, de, top_k=top)
+    if want_rerank:
+        import kb_rag
+        ranker = kb_rag.load_reranker()
+        pairs = [[query, row.get("text") or row.get("snippet") or ""] for row in fused]
+        try:
+            values = ranker.predict(pairs)
+        except Exception as exc:  # noqa: BLE001
+            raise kb_rag.RetrievalUnavailable(f"块级 Reranker 推理失败：{exc}") from exc
+        for row, value in zip(fused, values):
+            row["rerank_score"] = float(value)
+            row["score"] = float(value)
+        fused.sort(key=lambda x: (-x["score"], str(x.get("path")), x.get("line_start") or 0))
+    return fused[:k]
 
 
 # ---------------------------------------------------------------- 自检夹具
@@ -902,6 +948,12 @@ def main():
     ap.add_argument("--search", default="")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("-k", type=int, default=8)
+    ap.add_argument("--mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                    default="bm25", help="块级检索模式（默认 bm25，保持旧行为）")
+    ap.add_argument("--rerank", action="store_true",
+                    help="hybrid 后过 CrossEncoder（CPU 慢，CUDA 快）")
+    ap.add_argument("--no-expand", action="store_true",
+                    help="关闭中文 query 的英文学术术语扩展")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -926,12 +978,19 @@ def main():
         print(json.dumps(m, ensure_ascii=False, indent=1))
         return 0
     if args.search:
-        res = search(args.search, k=args.k)
+        try:
+            res = search(args.search, k=args.k, mode=args.mode, rerank=args.rerank,
+                         expand_terms=not args.no_expand)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[FAIL] {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
         if args.json:
-            print(json.dumps({"query": args.search, "results": res},
+            print(json.dumps({"query": args.search, "mode": args.mode,
+                              "rerank": bool(args.rerank), "results": res},
                              ensure_ascii=False, indent=1))
             return 0
-        print(f'语料检索: "{args.search}"   命中 {len(res)} 块\n')
+        print(f'语料检索: "{args.search}"  mode={args.mode}'
+              f'{" + rerank" if args.rerank else ""}  命中 {len(res)} 块\n')
         for i, r in enumerate(res, 1):
             print(f'{i:>2}. [{r["score"]}] {r["path"]}:{r["line_start"]}-{r["line_end"]}')
             if r.get("heading"):

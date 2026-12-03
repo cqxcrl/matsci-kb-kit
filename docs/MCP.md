@@ -30,7 +30,7 @@ python mcp/server.py --vault /path/to/vault --allow-write # 额外允许写工�
 
 这与工具链「默认干跑、`--apply` 显式开启」的写盘纪律同构。
 
-## 工具清单（20 个）
+## 插件 server 的工具清单（20 个）
 
 **只读（默认即可用，18 个）**：`kb_route`（首选，分层取证）、`kb_search`、`kb_resolve`、
 `kb_where`、`kb_corpus_search`、`kb_graph`、`kb_backlinks`、`kb_stats`、`kb_tags`、
@@ -41,6 +41,34 @@ python mcp/server.py --vault /path/to/vault --allow-write # 额外允许写工�
 `with_obsidian=true` 铺可选层。升级已有库的 `--update-tools` 走 CLI，见 GETTING-STARTED §9）。
 
 工具注册表真源是 `mcp/server.py` 的 `TOOLS` 列表；`--list-tools` 可机器可读地核对。
+
+## 库内只读 server（`tools/kb_mcp_server.py`，12 个工具）
+
+`mcp/server.py` 是**插件级** server；库内另有一个**随库复制**的只读 server
+`tools/kb_mcp_server.py`。两者用途不同，不是替代关系：
+
+| | 插件 `mcp/server.py` | 库内 `tools/kb_mcp_server.py` |
+|---|---|---|
+| 工具数 | 20 | 12 |
+| 写能力 | 有（双钥门禁） | **无**（只读） |
+| 依赖 | 官方 `mcp` SDK | **零第三方依赖**（stdio，标准库） |
+| 典型用途 | 插件安装后的默认入口、`kb_init` 建库 | 外部 Agent 只读取证、按库分发 |
+
+12 个工具：`kb_health` / `kb_search` / `kb_get_page` / `kb_route` / `kb_agentic` /
+`kb_corpus` / `kb_methods` / `kb_param_windows` / `kb_exp_evidence` / `kb_verify_quote` /
+`kb_graph` / `kb_resolve`。它只允许读取 `wiki/` 与 `projects/` 下的 `.md`；
+`raw/`、`.qc/`、`_archive/`、`.claude/` 一律拒绝。
+
+```json
+{
+  "mcpServers": {
+    "matsci-kb-readonly": {
+      "command": "python",
+      "args": ["-X", "utf8", "/path/to/vault/tools/kb_mcp_server.py"]
+    }
+  }
+}
+```
 
 ## 插件配置：两个根变量变体
 

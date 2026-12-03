@@ -38,8 +38,31 @@ import argparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import kb_lib as K
+import kb_intent as I
+from kb_rag import RetrievalUnavailable
 
-DEFAULT_BUDGET = {"L1": 5, "L2": 5, "L3": 8}
+
+class RouteUnavailable(RetrievalUnavailable):
+    """L3 语料索引缺失/不可用。
+
+    与 RetrievalUnavailable 同属“环境未就绪”类：HTTP 层映射 503，
+    CLI 层显式报错——**不得**再把缺索引渲染成 L3=[] 的成功响应（审核 N1）。
+    """
+
+
+DEFAULT_BUDGET = I.DEFAULT_BUDGET
+# 兼容别名：旧调用方/测试仍可 import kb_route.INTENT_RULES。
+INTENT_RULES = I.INTENT_RULES
+
+
+def auto_page_settings(query, fast=False):
+    """兼容包装：页面召回模式（真源 kb_intent.page_settings）。"""
+    return I.page_settings(query, fast=fast)
+
+
+def adaptive_budget(query, base=None):
+    """兼容包装：按意图返回 (budget, intents)（真源 kb_intent.budget_for）。"""
+    return I.budget_for(query, base=base)
 
 # 类型 → wiki 子目录（**不能加 s 拼接**：entity → "entitys" 不存在，正确是 entities）。
 # 🔴 2026-10-14：本文件与 `kb_search.py` 曾**各有一份**该常量（诊断 P1-4），
@@ -61,18 +84,53 @@ def _meta_and_bm():
     return KS, KS.load_index()
 
 
-def layer1(query, k, KS, meta, bm):
-    """综合层：concept / entity / topic。"""
-    alias_hits = KS.resolve_aliases(query, meta.get("alias_map", {}))
-    strong = [(a, c) for a, c in alias_hits if len(a) >= 3] or alias_hits[:1]
-    canon = [c for _, c in strong]
-    qt = K.tokenize(query)
-    for c in canon:
-        qt.extend(K.tokenize(c))
-    for a, c in alias_hits:
-        if c not in canon:
+def _page_ranked(query, k, KS, meta, bm, types=None, mode="bm25",
+                 expand_terms=False, rerank_k=0):
+    """L1/L2 页面候选排名：bm25 / dense / hybrid_rrf / hybrid。
+
+    · bm25：默认，字段加权 + 别名扩展；
+    · dense：页面级向量（text2vec）；
+    · hybrid_rrf：BM25 + 向量 RRF，无 CrossEncoder；
+    · hybrid：kb_rag 的完整 hybrid（RRF + 本地 CrossEncoder）。
+    · expand_terms：中文 query 追加英文学术术语。
+    """
+    q = query
+    if expand_terms:
+        import kb_terms as T
+        q = T.expand_query(query)
+    if mode == "bm25":
+        alias_hits = KS.resolve_aliases(q, meta.get("alias_map", {}))
+        strong = [(a, c) for a, c in alias_hits if len(a) >= 3] or alias_hits[:1]
+        canon = [c for _, c in strong]
+        qt = K.tokenize(q)
+        for c in canon:
             qt.extend(K.tokenize(c))
-    ranked = KS.bm25_score(qt, bm, canon, query_raw=query)
+        for a, c in alias_hits:
+            if c not in canon:
+                qt.extend(K.tokenize(c))
+        return KS.bm25_score(qt, bm, canon, query_raw=q)
+
+    import kb_semantic_search as SEM
+    import kb_rag
+    kb_rag._check_semantic(SEM)
+    n = max(k * 3, 20)
+    if mode == "dense":
+        return SEM.semantic_search(q, top_k=n)
+    if mode == "hybrid_rrf":
+        return SEM.hybrid_search(q, top_k=n)
+    if mode == "hybrid":
+        data = kb_rag.retrieve(q, k=n, mode="hybrid",
+                               type_filter=list(types or []),
+                               rerank_k=rerank_k)
+        return [(r["name"], r["score"]) for r in data.get("results") or []]
+    raise ValueError("page mode 必须是 bm25 / dense / hybrid_rrf / hybrid")
+
+
+def layer1(query, k, KS, meta, bm, mode="bm25", expand_terms=False):
+    """综合层：concept / entity / topic。"""
+    ranked = _page_ranked(query, k, KS, meta, bm,
+                          types={"concept", "entity", "topic"},
+                          mode=mode, expand_terms=expand_terms)
     out = []
     for name, score in ranked:
         s, u, tags, al, t = KS.meta_of(meta, name)
@@ -87,15 +145,11 @@ def layer1(query, k, KS, meta, bm):
     return out
 
 
-def layer2(query, k, KS, meta, bm):
+def layer2(query, k, KS, meta, bm, mode="bm25", expand_terms=False):
     """文献卡层：source。"""
-    alias_hits = KS.resolve_aliases(query, meta.get("alias_map", {}))
-    strong = [(a, c) for a, c in alias_hits if len(a) >= 3] or alias_hits[:1]
-    canon = [c for _, c in strong]
-    qt = K.tokenize(query)
-    for c in canon:
-        qt.extend(K.tokenize(c))
-    ranked = KS.bm25_score(qt, bm, canon, query_raw=query)
+    ranked = _page_ranked(query, k, KS, meta, bm,
+                          types={"source"},
+                          mode=mode, expand_terms=expand_terms)
     page_fm = K.load_page_fm(meta)               # 🆕 侧车/内嵌双读（2026-10-15）
     out = []
     for name, score in ranked:
@@ -133,26 +187,101 @@ def layer2(query, k, KS, meta, bm):
     return out
 
 
-def layer3(query, k):
-    """原文层：raw 全文块。"""
-    try:
-        import kb_corpus as C
-    except ImportError:
-        return []
-    try:
-        return [dict(r, layer="L3",
-                     citation=f"`{r['path']}`:{r['line_start']}-{r['line_end']}")
-                for r in C.search(query, k=k)]
-    except FileNotFoundError:
-        return []
+def layer12(query, k1, k2, KS, meta, bm, mode="bm25", expand_terms=False):
+    """一次页级召回，按类型切分 L1/L2（硬件受限时的关键优化）。
+
+    旧实现 L1、L2 各跑一遍 semantic+CE；hybrid 模式下这是 2× 候选精排，
+    在 6 GiB 显存/16 GB RAM 的机器上直接把单查询推到 5–6 s。
+    这里只跑一次 retrieval，按 type 切分；某层候选不足时才对该层回退。
+    """
+    pool_k = max(k1 + k2 + 8, 20)
+    ranked = _page_ranked(
+        query, pool_k, KS, meta, bm, types=None, mode=mode,
+        expand_terms=expand_terms,
+        rerank_k=(max(10, (k1 + k2) * 2) if mode == "hybrid" else 0))
+    page_fm = K.load_page_fm(meta)
+    l1, l2 = [], []
+    for name, score in ranked:
+        s, u, tags, al, t = KS.meta_of(meta, name)
+        if t in ("concept", "entity", "topic") and len(l1) < k1:
+            l1.append({"layer": "L1", "name": name, "type": t,
+                       "score": round(score, 3), "summary": s,
+                       "citation": _cite(name, t),
+                       "path": KS.page_path(name, t)})
+        elif t == "source" and len(l2) < k2:
+            rel = str((page_fm.get(name) or {}).get("source_reliability") or "")[:160]
+            if not rel:
+                cands = [os.path.join(K.WIKI, "sources", name + ".md")]
+                cands += glob.glob(os.path.join(K.VAULT, "projects", "*",
+                                                "sources", name + ".md"))
+                for p in cands:
+                    if not os.path.exists(p):
+                        continue
+                    fmr, _ = K.split_frontmatter(K.read_text(p))
+                    rel = str(K.parse_frontmatter(fmr).get(
+                        "source_reliability") or "")[:160]
+                    if rel:
+                        break
+            l2.append({"layer": "L2", "name": name, "type": t,
+                       "score": round(score, 3), "summary": s,
+                       "source_reliability": rel,
+                       "citation": _cite(name, t),
+                       "path": KS.page_path(name, t)})
+        if len(l1) >= k1 and len(l2) >= k2:
+            break
+    # 候选池偏科时只回退缺的那一层，避免把两遍检索常态化。
+    if len(l1) < k1:
+        l1 = layer1(query, k1, KS, meta, bm, mode=mode,
+                    expand_terms=expand_terms)
+    if len(l2) < k2:
+        l2 = layer2(query, k2, KS, meta, bm, mode=mode,
+                    expand_terms=expand_terms)
+    return l1, l2
 
 
-def route(query, budget=None, layers=(1, 2, 3)):
+def layer3(query, k, mode="hybrid_rerank", rerank=False):
+    """原文层：raw 全文块（mode: bm25 / dense / hybrid / hybrid_rerank）。
+
+    🔴 审核 N1：旧实现吞掉 ImportError / FileNotFoundError 返回 []，语料索引
+    缺失时 `/route`、`/ask` 会静默 L3=[]（`/corpus` 却显式 503）。现在索引
+    缺失一律抛 RouteUnavailable；调用方要么显式报错，要么显式记 gap。
+    """
+    import kb_corpus as C
+    if mode in ("bm25", "hybrid", "hybrid_rerank") and C.load_corpus() is None:
+        raise RouteUnavailable(
+            "语料索引缺失，L3 原文层不可用；先运行 python tools/kb.py index corpus")
+    try:
+        rows = C.search(query, k=k, mode=mode, rerank=rerank)
+    except FileNotFoundError as exc:
+        raise RouteUnavailable(
+            f"语料索引文件缺失，L3 原文层不可用：{exc}；"
+            "先运行 python tools/kb.py index corpus") from exc
+    return [dict(r, layer="L3",
+                 citation=f"`{r['path']}`:{r['line_start']}-{r['line_end']}")
+            for r in rows]
+
+
+def route(query, budget=None, layers=(1, 2, 3),
+          corpus_mode="hybrid_rerank", corpus_rerank=False, adaptive=False,
+          page_mode="auto", page_expand=False):
     """按层检索并组装上下文包。"""
-    budget = dict(DEFAULT_BUDGET, **(budget or {}))
+    requested_page = page_mode
+    prof = I.profile(query)
+    if page_mode in ("auto", "auto_fast"):
+        page_mode, auto_expand = I.page_settings(
+            query, fast=(page_mode == "auto_fast"), labels=prof["labels"])
+        page_expand = page_expand or auto_expand
+    intents = []
+    if adaptive and not budget:
+        budget = dict(prof["budget"])
+        intents = list(prof["labels"])
+    else:
+        budget = dict(DEFAULT_BUDGET, **(budget or {}))
     KS, (meta, bm) = _meta_and_bm()
     pkg = {
         "query": query,
+        "intent": {"labels": prof["labels"], "primary": prof["primary"],
+                   "reason": prof["reason"]},
         "L0": {
             "pages": meta.get("count"),
             "alias_entries": len(meta.get("alias_map", {})),
@@ -160,13 +289,28 @@ def route(query, budget=None, layers=(1, 2, 3)):
                      "各层证据强度不同，勿把 L1 的综合结论当作一手证据。"),
         },
         "L1": [], "L2": [], "L3": [],
+        "corpus": {"mode": corpus_mode,
+                   "rerank": bool(corpus_rerank or corpus_mode == "hybrid_rerank")},
+        "page": {"requested": requested_page, "mode": page_mode,
+                 "expand": bool(page_expand)},
+        "adaptive": {"enabled": bool(adaptive), "intents": intents,
+                     "budget": budget},
     }
-    if 1 in layers:
-        pkg["L1"] = layer1(query, budget["L1"], KS, meta, bm)
-    if 2 in layers:
-        pkg["L2"] = layer2(query, budget["L2"], KS, meta, bm)
+    if 1 in layers and 2 in layers:
+        # 硬件受限：一次页级召回同时切分 L1/L2，避免 hybrid 两遍 semantic+CE。
+        pkg["L1"], pkg["L2"] = layer12(
+            query, budget["L1"], budget["L2"], KS, meta, bm,
+            mode=page_mode, expand_terms=page_expand)
+    else:
+        if 1 in layers:
+            pkg["L1"] = layer1(query, budget["L1"], KS, meta, bm,
+                               mode=page_mode, expand_terms=page_expand)
+        if 2 in layers:
+            pkg["L2"] = layer2(query, budget["L2"], KS, meta, bm,
+                               mode=page_mode, expand_terms=page_expand)
     if 3 in layers:
-        pkg["L3"] = layer3(query, budget["L3"])
+        pkg["L3"] = layer3(query, budget["L3"], mode=corpus_mode,
+                          rerank=corpus_rerank)
     pkg["counts"] = {k: len(pkg[k]) for k in ("L1", "L2", "L3")}
     # 相关性信号：BM25 **没有分数下限**，任何查询都会凑满 k 条。
     # 不给出这个信号，Agent 就无法区分「确实命中」与「勉强凑数」。
@@ -228,8 +372,84 @@ def selftest():
     good3 = p3["counts"]["L2"] == 0 and p3["counts"]["L3"] == 0
     print(f"  [{'ok' if good3 else 'FAIL'}] --layer 限制生效（仅 L1）")
     ok = ok and good3
+    # 自适应预算：比较+数字应同时命中，且 L3/ L2 不被压窄
+    b, intents = adaptive_budget("比较 A 与 B 的容量和过电位")
+    good4 = ("comparison" in intents and "number" in intents
+             and b["L2"] >= 8 and b["L3"] >= 12)
+    print(f"  [{'ok' if good4 else 'FAIL'}] 自适应预算：intents={intents} budget={b}")
+    ok = ok and good4
+    b2, i2 = adaptive_budget("什么是固态电解质")
+    good5 = (i2 == [] and b2 == DEFAULT_BUDGET)
+    print(f"  [{'ok' if good5 else 'FAIL'}] 无意图时回退默认预算")
+    ok = ok and good5
+    # 页面模式：E1 反例（C05/H03）与真争议（R01）必须分开（审核 §10.5.2）
+    page_c05 = auto_page_settings(
+        "比较 GITT 与 EIS 在固相扩散系数测量上的假设与局限。")
+    page_h03 = auto_page_settings(
+        "从「AI4Science 可复现性」到「科学智能体自主性分级」的推理链是什么？")
+    page_r01 = auto_page_settings(
+        "AI4Science 可复现性争议的主要观点与证据边界是什么？")
+    good6 = (page_c05 == ("bm25", False) and page_h03 == ("bm25", False)
+             and page_r01 == ("hybrid", False)
+             and auto_page_settings("争议", fast=True) == ("bm25", True))
+    print(f"  [{'ok' if good6 else 'FAIL'}] 页面模式：C05/H03=bm25，R01=hybrid，"
+          f"fast=bm25+expand")
+    ok = ok and good6
+    # N1：语料索引缺失必须显式报错，不得返回 []
+    import kb_corpus as C
+    _orig_load = C.load_corpus
+    C.load_corpus = lambda: None
+    try:
+        try:
+            layer3("测试", k=1, mode="bm25")
+            missing_ok = False
+        except RouteUnavailable:
+            missing_ok = True
+    finally:
+        C.load_corpus = _orig_load
+    print(f"  [{'ok' if missing_ok else 'FAIL'}] N1 语料索引缺失时 L3 显式报错")
+    ok = ok and missing_ok
+    # 有语料索引时 L3 正常路径（空库/无索引时 skip）
+    if _orig_load() is not None:
+        p4 = route("固态电解质", layers=(1, 2, 3), corpus_mode="bm25",
+                   adaptive=False, page_mode="bm25")
+        good7 = p4["counts"]["L3"] >= 0 and "intent" in p4
+        print(f"  [{'ok' if good7 else 'FAIL'}] L3 bm25 路径可跑通"
+              f"（{p4['counts']['L3']} 条）")
+        ok = ok and good7
+    else:
+        print("  [skip] 语料索引缺失：L3 正常路径跳过（N1 失败路径已测）")
     print("=== selftest", "PASS ===" if ok else "FAIL ===")
     return 0 if ok else 1
+
+
+def _serve_route(args, layer_arg):
+    """--json 时优先走常驻服务（warm + 签名缓存）；连接失败返回 None 并回退本地。"""
+    import urllib.parse
+    import urllib.request
+    port = int(os.environ.get("MATSCI_SERVE_PORT") or 8791)
+    qs = urllib.parse.urlencode({
+        "q": args.query, "budget": args.budget or "", "layer": layer_arg or "",
+        "corpus_mode": args.corpus_mode,
+        "corpus_rerank": "1" if args.corpus_rerank else "0",
+        "adaptive": "0" if args.no_adaptive else "1",
+        "page_mode": args.page_mode,
+        "page_expand": "1" if args.page_expand else "0",
+    })
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/route?{qs}", timeout=240) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[i] 常驻服务不可用（{type(exc).__name__}），回退进程内检索；"
+              "首次 hybrid_rerank 可能冷加载模型。可先 "
+              "`python tools/kb.py serve start --warm`", file=sys.stderr)
+        return None
+    if isinstance(data, dict) and data.get("error"):
+        print(f"[i] 常驻服务返回错误：{data.get('error')}；回退进程内检索",
+              file=sys.stderr)
+        return None
+    return data
 
 
 def main():
@@ -238,6 +458,19 @@ def main():
     ap.add_argument("--budget", default="", help="L1,L2,L3 条数，如 5,5,8")
     ap.add_argument("--layer", default="", help="只跑指定层，如 1 或 1,2")
     ap.add_argument("--no-corpus", action="store_true")
+    ap.add_argument("--corpus-mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                    default="hybrid_rerank", help="L3 块级检索模式（默认 hybrid_rerank）")
+    ap.add_argument("--corpus-rerank", action="store_true", help="L3 融合后过 CrossEncoder")
+    ap.add_argument("--no-adaptive", action="store_true",
+                    help="关闭按查询意图调整 L1/L2/L3 预算")
+    ap.add_argument("--page-mode",
+                    choices=["auto", "auto_fast", "bm25", "dense", "hybrid_rrf", "hybrid"],
+                    default="auto",
+                    help="L1/L2 页面召回模式（auto=争议 hybrid；auto_fast=争议 bm25+扩展）")
+    ap.add_argument("--page-expand", action="store_true",
+                    help="L1/L2 也启用中文→英文学术术语扩展")
+    ap.add_argument("--no-server", action="store_true",
+                    help="跳过常驻服务，强制进程内检索")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -254,7 +487,23 @@ def main():
     if not args.layer and args.no_corpus:
         layers = (1, 2)
 
-    pkg = route(args.query, budget=budget, layers=layers)
+    if args.json and not args.no_server:
+        layer_arg = args.layer or ("1,2" if args.no_corpus else "")
+        served = _serve_route(args, layer_arg)
+        if served is not None:
+            print(json.dumps(served, ensure_ascii=False, indent=1))
+            return 0
+
+    try:
+        pkg = route(args.query, budget=budget, layers=layers,
+                    corpus_mode=args.corpus_mode, corpus_rerank=args.corpus_rerank,
+                    adaptive=not args.no_adaptive,
+                    page_mode=args.page_mode, page_expand=args.page_expand)
+    except (RetrievalUnavailable, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": {
+            "type": type(exc).__name__, "message": str(exc)}},
+            ensure_ascii=False), file=sys.stderr)
+        return 3 if isinstance(exc, RetrievalUnavailable) else 2
 
     if args.json:
         print(json.dumps(pkg, ensure_ascii=False, indent=1))

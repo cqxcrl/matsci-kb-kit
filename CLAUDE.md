@@ -96,4 +96,4 @@ CI（`.github/workflows/verify.yml`）在 ubuntu 上跑 verify_plugin ＋ unitte
 | QC 循环 / 审稿循环 / 批次 ingest | 技能 `kb-qc-loop` / `kb-review-cycle` / `kb-ingest-batch` |
 
 ---
-_基于 [karpathy/llm-wiki](https://github.com/karpathy/llm-wiki) 的构想构建；仓库谱系续接 matsci-kb-kit（v0.4.0）。_
+_基于 [karpathy/llm-wiki](https://github.com/karpathy/llm-wiki) 的构想构建；仓库谱系续接 matsci-kb-kit（v0.5.0）。_

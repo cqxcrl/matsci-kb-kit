@@ -13,7 +13,7 @@ class TestManifests(unittest.TestCase):
         for rel in (".claude-plugin/plugin.json", ".qoder-plugin/plugin.json"):
             data = self._load(rel)
             self.assertEqual(data["name"], "matsci-knowledge-base")
-            self.assertEqual(data["version"], "0.4.0")
+            self.assertEqual(data["version"], "0.5.0")
 
     def test_qoder_display_name_and_skills(self):
         data = self._load(".qoder-plugin/plugin.json")

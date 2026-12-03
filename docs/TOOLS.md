@@ -25,13 +25,78 @@
 | 原文块回指 | `python tools/kb.py corpus "旋涂法" -k 8 --json` |
 | 索引维护 | `python tools/kb.py index build` / `index embed` / `index corpus` |
 | 健康检查 | `python tools/kb.py doctor --check-reranker` |
+| 检索质量评测（gold set） | `python tools/kb.py eval --gold projects/诊断工程/eval/gold_v3.json` |
+| 块级稠密索引（Phase 1 实验） | `python tools/kb.py index chunk-embed` |
+| 块级混合检索 | `python tools/kb.py corpus "放电容量" --mode hybrid_rerank` |
 | 常驻服务 | `python tools/kb.py serve start --warm` / `serve status` / `serve stop` |
 | 文献证据化二次加工 | `python tools/kb.py lit enrich request --page sources/X.md` |
+
+### 检索质量评测（Phase 0，2026-11-20）
+
+`kb_eval.py` 是**检索质量**的尺子，补的是 `kb_baseline.py` 没覆盖的维度
+（`kb_baseline` 当前只实现 9 项结构指标，见其 `--coverage` 输出）。
+
+- gold set：`projects/诊断工程/eval/gold_v1.json`（30 条，六类：定义/比较/机制/数字/多跳/争议）；
+  标注规范见同目录 `README.md`。
+- 先校验：`python tools/kb.py eval --validate-gold`（页面存在、行号越界、quote 逐字匹配）。
+- 跑基线：`python tools/kb.py eval`；默认四路径 `bm25 / hybrid / route / agentic`，
+  指标为页面 Recall@10 / MRR / nDCG@10、块 Recall@8 / MRR / nDCG@8、p50/p95 延迟。
+- 报告落 `projects/诊断工程/eval/reports/`，**刻意不放 `raw/notes/`**：
+  那里在语料索引范围内，写报告会让语料索引立刻“缺文件”。
+- 评测前先 `index build` / `index embed` / `index corpus`；索引过期会拒绝运行（`--allow-stale` 可强行继续，但会记警告）。
+
+### 块级稠密（Phase 1，实验）
+
+L3 的 BM25 在「中文 query ↔ 英文 raw 全文」上命中率低（50 条 gold set 块 R@8 = 0.20）。
+2026-11-20 实测：**BM25 + `kb_terms` 英文学术术语扩展**把块 R@8 提到 **0.60**、MRR 0.133→0.330，
+p50 约 0.36 s。随后 **BGE-M3 + 标题前缀 + hybrid_rerank** 进一步到
+**块 R@8 0.667 / MRR 0.436**（p50 833 ms），已设为 `kb.py ask/route` 的 L3 默认。
+
+| L3 配置 | 块 R@8 | 块 MRR | p50 |
+|---|---:|---:|---:|
+| bm25 + 术语扩展 | 0.600 | 0.330 | 355 ms |
+| dense（BGE-M3 + 标题） | 0.600 | 0.391 | 25 ms |
+| hybrid | 0.600 | 0.447 | 430 ms |
+| **hybrid_rerank（默认）** | **0.667** | **0.436** | 833 ms |
+
+route p50 1.19 s / p95 1.46 s；agentic p50 3.31 s / p95 4.76 s，在 5–15 s 内。
+低层 `kb.py corpus` 默认仍是 `bm25`（精确词法排查）；缺块索引时 `kb.py ask` 会明确报错，
+需先 `python tools/kb.py index chunk-embed`。CLI 首次查询含模型加载约 25 s；
+`python tools/kb.py serve start --warm` 后热态 1–5 s。
+构建/查询默认只读本地缓存；首次下载模型需 `MATSCI_CHUNK_ALLOW_DOWNLOAD=1`，
+可用 `MATSCI_CHUNK_EMBED_MODEL` 指定模型。
+
+### 自适应预算与图扩展（2026-11-20）
+
+`kb.py ask` 默认按查询意图调整 L1/L2/L3 预算：比较 6/8/6、机制 5/8/8、争议 5/8/10、
+数字核验 3/6/12、多跳 6/8/6；多条命中逐层取 max，未命中回退 5/5/8。`--no-adaptive` 关闭。
+图扩展默认 `--graph-policy auto`：只有明确多跳/关系意图才跑（“从…到…”“推理链”“路径”“谁引用谁”），
+普通比较/机制不再空转；`always|never` 可显式覆盖，`--no-graph` 等价 never。
+
+**L1/L2 页面召回**默认 `--page-mode auto`：争议类用 hybrid，其余用 bm25。
+gold v3 mechanism+controversy（45 条）实测：
+
+| 页面模式 | R@10 | MRR | nDCG@10 | p50 |
+|---|---:|---:|---:|---:|
+| bm25 | 0.456 | 0.837 | 0.513 | 1.18 s |
+| hybrid | 0.483 | 0.744 | 0.498 | 5.67 s |
+| **auto（争议 hybrid + 其余 bm25）** | **0.491** | **0.864** | **0.548** | 1.22 s |
+| auto_fast（争议 bm25+扩展） | 0.474 | 0.848 | 0.529 | 1.43 s |
+
+机制类 BM25 最好，争议类 hybrid 显著最好；`dense` 单路最差，`hybrid_rrf` MRR 高但 recall 低。
+全量 100 条 auto：页面 R@10 0.618→0.633、nDCG 0.571→0.585，但争议题 p95 升至 11.9 s；
+尾延迟敏感用 `auto_fast`（p95 2.19 s）。显式覆盖 `--page-mode bm25|dense|hybrid_rrf|hybrid`；
+`--page-expand` 让 L1/L2 也用中英术语扩展。
 
 `hybrid` 的 RRF 只负责候选融合，**不等于精排**。融合候选必须由本地 CrossEncoder 重排；
 模型缺失、索引过期或推理失败时明确失败，不退回 BM25 冒充混合检索。默认模型为
 `BAAI/bge-reranker-base`，可用 `MATSCI_RERANKER_MODEL` 指向本地模型；首次下载必须显式使用
 `--allow-download` 或 `MATSCI_RERANKER_ALLOW_DOWNLOAD=1`。
+
+> 语义嵌入模型与 CrossEncoder **默认都只读本地缓存**（2026-11-20 起；旧实现即使已缓存也会先向 HF 发 HEAD，
+> 断网时多次指数退避）。首次下载分别用 `MATSCI_ST_ALLOW_DOWNLOAD=1` /
+> `MATSCI_RERANKER_ALLOW_DOWNLOAD=1` 显式授权；`kb_eval.py` 还会设 `HF_HUB_OFFLINE=1`，
+> 保证评测不因网络重试卡住。
 
 ### 常驻服务端点（`kb.py serve`）
 
@@ -53,19 +118,68 @@
 
 `kb.py index build` 后索引签名变化会自动重载并清空图缓存；`&reload=1` 可强制重载。
 
+### 只读 MCP 接口（`tools/kb_mcp_server.py`）
+
+把库暴露成 **MCP stdio server**，**不注册任何写工具**。12 个工具：
+`kb_health` / `kb_search` / `kb_get_page` / `kb_route` / `kb_agentic` / `kb_corpus` /
+`kb_methods` / `kb_param_windows` / `kb_exp_evidence` / `kb_verify_quote` /
+`kb_graph` / `kb_resolve`。零第三方依赖；所有检索仍走库内 CLI（单一真源）。
+
+> ⚠️ 插件缓存里的 `mcp/server.py`（Qoder 插件目录）是**部署副本**，插件升级可能覆盖。
+> 库内本文件才是持久源；改插件副本前备份 `.bak-YYYYMMDD`，升级后重跑 `--list-tools` /
+> `--selftest`，确认工具数与库内一致。
+
+```json
+{
+  "mcpServers": {
+    "matsci-kb": {
+      "command": "<库外路径>",
+
+      "timeout": 180000
+    }
+  }
+}
+```
+
+- 自检：`python tools/kb_mcp_server.py --selftest`；工具清单：`--list-tools`；
+  生成配置：`--print-config`。
+- 路径门禁：`kb_get_page` / `kb_verify_quote` 只允许 `wiki/` 与 `projects/` 下的 `.md`。
+- **只读边界**：本服务器只读；宿主 agent 自己的 Write/Edit/Bash 不受它约束。
+  要硬隔离，用独立账户或容器只读挂载（见下方「只读与数据安全」）。
+- `kb_route` 是首选检索入口（L1 概念/主题页 → L2 文献卡 → L3 原文块）；
+  `kb_search` 默认 BM25，semantic/hybrid 首次可能加载模型。
+- `kb_param_windows` / `kb_exp_evidence` 的窗口是库内论文**实际写过的值分布**，
+  不是推荐值/最优值；跨体系不可搬用。
+
+### 只读与数据安全
+
+- **防误操作**（默认）：MCP 无写工具 + `kb.py`/`lit_*` 的 `--apply` 纪律 +
+  `.qc/backups/` + git。宿主 agent 仍可能用自身文件工具写库——这是**纪律性只读**。
+- **防恶意/防泄漏**（需要时）：给消费者单独 Windows 用户并对库目录设只读 ACL，
+  MCP/HTTP 服务以该用户运行；或用 WSL/容器 `:ro` 挂载；或只给只读镜像。
+- **云侧 agent**：不要把本地库目录直接暴露给云端；只给导出/摘要，或走公网鉴权网关，
+  并先做数据分级（未发表数据、论文全文、项目卡）。
+
 | 工具 | 用途 | 用法示例 |
 |------|------|----------|
+| `kb_mcp_server.py` | 只读 MCP 接口（12 工具：health/search/get_page/route/agentic/corpus/methods/param_windows/exp_evidence/verify_quote/graph/resolve） | `python tools/kb_mcp_server.py --selftest` |
 | `kb_lib.py` | 共享库（被其他工具导入；DOI 归一、frontmatter 解析/重组、代码剔除、lit 配置加载）。`--selftest` 跑底座不变量 | `python tools/kb_lib.py --selftest` |
-| `kb.py` | **统一首选入口**：ask/search/route/corpus/index/serve/lit/qc/doctor/tools | `python tools/kb.py ask "<问题>" --json` |
+| `kb.py` | **统一首选入口**：ask/search/route/corpus/index/serve/lit/qc/doctor/eval/verify-answer/eval-compare/tools | `python tools/kb.py ask "<问题>" --json` |
 | `kb_rag.py` | 传统 RAG 引擎：BM25、向量、RRF、强制本地 CrossEncoder、Top-K | 由 `kb.py search/ask` 调用 |
-| `kb_agentic.py` | 模型无关 Agentic RAG：分类、规划、有界分层检索、图扩展、证据包 | 由 `kb.py ask --strategy agentic` 调用 |
+| `kb_eval.py` | 检索质量评测：gold set 校验 + bm25/hybrid/route/agentic 四路径 Recall@K/MRR/nDCG + 延迟 + 编排步级指标 | `python tools/kb.py eval --validate-gold` |
+| `kb_eval_compare.py` | 两份 eval report 的 before/after 对照（mechanism/controversy 子集；页面/块硬闸） | `python tools/kb.py eval-compare --before old/report.json --after new/report.json` |
+| `kb_intent.py` | 查询意图画像（编排层唯一真源）：labels/primary/budget/page/graph/entry；50 条夹具 + E1 反例自检 | `python tools/kb_intent.py --selftest` |
+| `kb_agentic.py` | 模型无关 Agentic RAG：意图画像、规划、有界分层检索、图扩展、步级可观测（elapsed/index_version）、显式 gap、自适应停止（marginal_zero / sufficient_evidence）、单源/冲突、可选 reflect | 由 `kb.py ask --strategy agentic` 调用 |
+| `kb_verify_answer.py` | 答案级验证（可选标注）：引用路径/行号、quote 逐字、数字/单位、单源/冲突标记 | `python tools/kb.py verify-answer --answer a.md --evidence run.json` |
 | `kb_manifest.py` | AST 静态工具/参数清单与规范替代入口 | `python tools/kb.py tools --json` |
 | `lit_enrich.py` | 模型无关二次加工：逐字证据校验、默认干跑、备份、幂等写页 | `python tools/kb.py lit enrich request --page sources/X.md` |
 | `kb_build_index.py` | BM25/元数据索引引擎（规范入口为 `kb.py index`） | `python tools/kb.py index build` |
 | `kb_search.py` | 旧检索兼容层（新调用用 `kb.py search`） | `python tools/kb_search.py "固态电解质"` |
 | `kb_route.py` | 分层证据引擎（L1/L2/L3；新调用用 `kb.py route`） | `python tools/kb.py route "<问题>"` |
 | `kb_semantic_search.py` | 嵌入索引与向量检索引擎 | `python tools/kb.py index embed` |
-| `kb_corpus.py` | raw 全文分块索引与检索（真实行号+字符区间回指） | `python tools/kb.py index corpus` |
+| `kb_corpus.py` | raw 全文分块索引与检索（真实行号+字符区间回指；支持 bm25/dense/hybrid/hybrid_rerank） | `python tools/kb.py index corpus` |
+| `kb_chunk_dense.py` | 块级多语稠密索引（可配置 bge-m3 / MiniLM；构建/搜索/RRF 融合；默认只读本地） | `python tools/kb.py index chunk-embed` |
+| `kb_terms.py` | 中文 query → 英文学术术语扩展（L3 跨语言检索；只追加、不改原 query） | `python tools/kb_terms.py --selftest` |
 | `kb_graph.py` | 多跳推理 / 枢纽与桥接页 | `python tools/kb_graph.py --path A B` |
 | `kb_where.py` | **「库内有没有 X」四目录检索**（逐目录报命中数；NULL 断言前必跑） | `python tools/kb_where.py "graphene"` |
 | `kb_backlinks.py` | 链接图分析与补链建议 | `python tools/kb_backlinks.py --suggest` |

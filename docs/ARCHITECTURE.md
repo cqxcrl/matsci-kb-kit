@@ -8,10 +8,11 @@ matsci-knowledge-base/
 ├── .qoder-plugin/         Qoder 清单（字段同构；skills 指向 ./skills/）
 ├── .mcp.json              MCP 声明（默认 Qoder 变体；Claude Code 换用见 docs/MCP.md）
 ├── skills/                9 个技能（插件级注册，两平台共用）
-├── tools/                 70 个 Python 工具 + 1 个期刊白名单数据文件
+├── tools/                 77 个 Python 工具 + 1 个期刊白名单数据文件
+│   └── kb_mcp_server.py   库内只读 MCP server（12 工具，零第三方依赖）
 ├── scaffold/              建库模板（dirs/meta/CLAUDE.md；bases/ 与 obsidian/ 为可选层）
 ├── scripts/kb_init.py     建库引擎（幂等；--update-tools 升级工具）
-├── mcp/server.py          MCP server（subprocess 包装库自己的 CLI）
+├── mcp/server.py          插件 MCP server（20 工具，含写工具双钥门禁）
 └── docs/                  随包文档（本目录）
 ```
 
@@ -72,6 +73,21 @@ kb.py 是这些的统一 CLI 入口（ask / search / route / corpus / index / se
 `kb_route` 的三层**不混排**：L1 是「本库的综合」（二手），L3 是「某篇论文某一段」（一手），
 可信度不同，混排会让 AI 把二手综合当一手证据。
 
+### 编排层（v0.5.0）
+
+`kb_intent.py` 是意图判断的**单一真源**：入口分类（simple / agentic）、L1/L2/L3 预算、
+页面召回模式、图扩展门控都只在这里维护，`kb_route` / `kb_agentic` 只消费画像。
+`kb.py ask` 默认按意图调整预算（比较 6/8/6、机制 5/8/8、争议 5/8/10…），
+`--no-adaptive` 可关；图扩展默认 `auto`（仅明确多跳/关系意图才跑，`always|never` 覆盖）；
+L1/L2 页面召回默认 `auto`（争议类 hybrid、其余 bm25；`auto_fast` 供尾延迟敏感场景）。
+
+`kb_terms.py` 只做**术语扩展**不做翻译：中文 query 追加英文学术术语，原中文 token 保留。
+`kb_chunk_dense.py` 提供 L3 块级多语稠密索引（BGE-M3）；`kb_corpus` 的模式为
+`bm25` / `dense` / `hybrid` / `hybrid_rerank`，其中 `hybrid_rerank` 是 `kb.py ask/route`
+的 L3 默认。索引缺失、模型不匹配或精排失败都**明确报错**，不静默退回 BM25。
+`kb.py serve` 提供常驻检索服务（`/health` `/search` `/ask` `/route` `/corpus` `/graph`），
+避免 Agentic 多步检索反复支付进程初始化与模型加载成本。
+
 ### 一条硬规则：hybrid 不静默降级
 
 `kb_rag.retrieve()` 的默认 `mode="hybrid"` 同时要求①嵌入索引②本地 Reranker
@@ -84,6 +100,18 @@ kb.py 是这些的统一 CLI 入口（ask / search / route / corpus / index / se
 
 Reranker 默认**只读本地模型**；首次下载必须显式加 `--allow-download`，
 避免在离线/受控环境里意外联网。
+
+## 评测与答案验证
+
+检索升级不能靠感觉，`kb_eval.py` 用人工 gold set（页面级 + 原文块级）跑
+`bm25 / hybrid / route / agentic` 四条路径，输出 Recall@K、MRR、nDCG@K 与延迟；
+`kb_eval_compare.py` 对两份报告做 before/after 对照，硬闸只覆盖页面/块指标。
+gold set 必须人工标注并先用 `--validate-gold` 校验收录页、行号与逐字引文；
+工具**不生成** gold set，也不把“没跑成”记成 0 分。
+
+`kb_verify_answer.py` 做答案级**机械核验**（不阻断交付）：引用路径存在、
+引号内文本能在 evidence 中逐字找到、数字/单位能在 evidence 中找到同单位近似值、
+`single_source_claims` / `l2_l3_conflicts` 标记未丢失。语义争议不做自动判定。
 
 ## 质检层（qc_*）
 
@@ -147,6 +175,13 @@ lit_discover → lit_digest → lit_fetch → lit_extract → lit_ingest → lit
 - `--check-deps`：只检查核心 4 包（pyyaml/jieba/numpy/PyMuPDF），缺了给出安装命令。
 
 ## MCP
+
+本仓库提供**两个** MCP server，用途不同：
+
+| server | 工具数 | 写能力 | 说明 |
+|---|---:|---|---|
+| `mcp/server.py`（插件级） | 20 | 有（`--allow-write` + `apply=true` 双钥） | 随插件安装，`.mcp.json` 默认指向它；含 `kb_init`，可从零建库 |
+| `tools/kb_mcp_server.py`（库内） | 12 | **无（只读）** | 零第三方依赖，随库复制；只暴露检索/取证/核验，路径门禁只允许 `wiki/` 与 `projects/` 的 `.md` |
 
 `mcp/server.py` 以 subprocess 调用库自己的 CLI（`python tools/<脚本>.py ... --json`），
 所以你无需常驻服务——若你另外起了 `kb_serve`，它会被 `kb.py` 自动优先使用（加速），

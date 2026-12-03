@@ -16,7 +16,7 @@ import build_plugin as BP  # noqa: E402
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from kb_lib import console_encoding  # noqa: E402
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 WHITELIST = [
     ".claude-plugin/plugin.json", ".qoder-plugin/plugin.json", ".mcp.json",
     "skills", "tools", "scaffold", "scripts/kb_init.py",

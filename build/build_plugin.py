@@ -249,6 +249,10 @@ def scan_leaks(root):
                 skipped += 1
                 continue
             for i, ln in enumerate(text.splitlines(), 1):
+                # plugin.yaml 的 tools/<path>: <sha256> 是机器生成的完整性清单；
+                # 64 位十六进制串可能碰巧命中纯数字 denylist，属误报，先验跳过。
+                if re.match(r"^\s*tools/[\w./-]+:\s+[0-9a-f]{64}\s*$", ln):
+                    continue
                 for pat, rx in pats:
                     if rx.search(ln):
                         hits.append((os.path.relpath(fp, root).replace("\\", "/"),

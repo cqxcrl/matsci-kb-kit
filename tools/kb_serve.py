@@ -32,7 +32,7 @@ CLI 模式下语义检索 **30.2 s/次**、混合检索 **56.0 s/次**。
 用法
 ----
     python tools/kb_serve.py --port 8791            # 前台常驻（可放后台跑）
-    python tools/kb_serve.py --port 8791 --warm     # 启动时预热语义模型
+    python tools/kb_serve.py --port 8791 --warm     # 预热页级/块级/精排三项模型
     python tools/kb_serve.py --status               # 查服务状态
     python tools/kb_serve.py --stop                 # 停止
     python tools/kb_serve.py --selftest             # 自检
@@ -53,6 +53,7 @@ CLI 模式下语义检索 **30.2 s/次**、混合检索 **56.0 s/次**。
 import os
 import io
 import sys
+import copy
 import json
 import time
 import argparse
@@ -69,13 +70,56 @@ DEFAULT_PORT = 8791
 _START = time.time()
 _LOCK = threading.Lock()          # 模型推理串行化（torch 在小机器上并发不划算）
 _STATE = {"meta": None, "bm": None, "sem": None, "warm": False,
-          "warm_error": None, "queries": 0, "graph": None, "index_signature": None}
+          "warm_error": None, "warm_all": None, "queries": 0,
+          "graph": None, "index_signature": None}
+
+# P2-1：查询→证据缓存。键含页级/语料/块级三套索引签名（N6），索引重建即自然失效。
+_SERVE_CACHE = {"data": {}, "hits": 0, "misses": 0, "max": 128}
 
 
 def _index_signature():
     paths = (K.META_PATH, K.BM25_PATH, K.META_FM_PATH, K.FULL_PATH)
     return tuple((p, os.path.getmtime(p), os.path.getsize(p)) if os.path.exists(p)
                  else (p, None, None) for p in paths)
+
+
+def cache_status():
+    return {"entries": len(_SERVE_CACHE["data"]),
+            "hits": _SERVE_CACHE["hits"],
+            "misses": _SERVE_CACHE["misses"],
+            "max": _SERVE_CACHE["max"]}
+
+
+def _cache_key(kind, q, params):
+    import kb_agentic
+    sig = kb_agentic.index_versions()["combined"]
+    raw = json.dumps({"kind": kind, "q": q, "params": params, "index": sig},
+                     ensure_ascii=False, sort_keys=True)
+    return raw, sig
+
+
+def _cache_get(key):
+    item = _SERVE_CACHE["data"].get(key)
+    if item is None:
+        _SERVE_CACHE["misses"] += 1
+        return None
+    _SERVE_CACHE["hits"] += 1
+    data = copy.deepcopy(item)
+    data["cache"] = {"hit": True,
+                     "index_version": (item.get("cache") or {}).get("index_version")}
+    for step in data.get("steps") or []:
+        step["cache_hit"] = True
+    return data
+
+
+def _cache_put(key, data, sig):
+    if len(_SERVE_CACHE["data"]) >= _SERVE_CACHE["max"]:
+        oldest = next(iter(_SERVE_CACHE["data"]), None)
+        if oldest:
+            _SERVE_CACHE["data"].pop(oldest, None)
+    stored = copy.deepcopy(data)
+    stored["cache"] = {"hit": False, "index_version": sig}
+    _SERVE_CACHE["data"][key] = stored
 
 
 # ---------------------------------------------------------------- 惰性加载
@@ -99,14 +143,108 @@ def get_semantic():
     return _STATE["sem"]
 
 
+def _elapsed_ms(started):
+    return round((time.perf_counter() - started) * 1000, 1)
+
+
 def warm_semantic():
-    """预热：加载模型 + 校验索引新鲜度。放进后台线程，不阻塞服务起来。"""
+    """预热页级语义模型（兼容旧入口），返回组件状态。"""
+    started = time.perf_counter()
     try:
-        SEM = get_semantic()
-        SEM.semantic_search("预热", top_k=1)
+        with _LOCK:
+            SEM = get_semantic()
+            SEM.semantic_search("预热", top_k=1)
         _STATE["warm"] = True
+        _STATE["warm_error"] = None
+        return {"ok": True, "elapsed_ms": _elapsed_ms(started), "error": None}
     except Exception as e:                       # noqa: BLE001
+        _STATE["warm"] = False
         _STATE["warm_error"] = f"{type(e).__name__}: {e}"
+        return {"ok": False, "elapsed_ms": _elapsed_ms(started),
+                "error": _STATE["warm_error"]}
+
+
+def _warm_dense():
+    """预热块级 BGE-M3；索引过期时显式报 stale，不假装 warm（审核 N4）。"""
+    started = time.perf_counter()
+    out = {"ok": False, "elapsed_ms": None, "error": None,
+           "fresh": None, "reason": "", "count": None,
+           "missing": None, "changed": None, "stale": None}
+    try:
+        import kb_chunk_dense as D
+        with _LOCK:
+            fresh = D.check_freshness()
+            out["fresh"] = bool(fresh.get("ok"))
+            out["reason"] = fresh.get("reason") or ""
+            out["count"] = fresh.get("count")
+            out["missing"] = len(fresh.get("missing") or [])
+            out["changed"] = len(fresh.get("changed") or [])
+            out["stale"] = len(fresh.get("stale") or [])
+            if not fresh.get("ok"):
+                out["error"] = (
+                    f"块级稠密索引不新鲜（{out['reason']}；缺失 {out['missing']}，"
+                    f"变化 {out['changed']}，幽灵 {out['stale']}）；"
+                    "先跑 python tools/kb.py index chunk-embed")
+                return out
+            D.search("预热", k=1)
+            out["ok"] = True
+    except Exception as e:                       # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        out["elapsed_ms"] = _elapsed_ms(started)
+    return out
+
+
+def _warm_reranker():
+    """预热 CrossEncoder（与 kb_rag._RERANKERS 的进程级缓存共用实例）。"""
+    started = time.perf_counter()
+    out = {"ok": False, "elapsed_ms": None, "error": None}
+    try:
+        import kb_rag
+        with _LOCK:
+            ranker = kb_rag.load_reranker()
+            ranker.predict([["预热", "预热"]])
+        out["ok"] = True
+    except Exception as e:                       # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        out["elapsed_ms"] = _elapsed_ms(started)
+    return out
+
+
+def warm_all():
+    """三项预热：页级语义 / 块级稠密 / CrossEncoder；单项失败不阻塞其余。
+
+    先挂一个“进行中”的报告到 _STATE，/health 在预热期间也能看到分项状态
+    （None=未开始，False=失败，True=完成），不会整段显示 null。
+    """
+    report = {"started_at": time.time(), "finished_at": None,
+              "semantic": {"ok": None, "elapsed_ms": None, "error": None},
+              "dense": {"ok": None, "elapsed_ms": None, "error": None,
+                        "fresh": None, "reason": "", "count": None},
+              "reranker": {"ok": None, "elapsed_ms": None, "error": None},
+              "all_ok": None}
+    _STATE["warm_all"] = report
+    report["semantic"] = warm_semantic()
+    report["dense"] = _warm_dense()
+    report["reranker"] = _warm_reranker()
+    report["finished_at"] = time.time()
+    report["all_ok"] = all(report[k]["ok"]
+                           for k in ("semantic", "dense", "reranker"))
+    return report
+
+
+def warm_status():
+    """供 /health 读取的预热状态（未预热时给明确的 null/False，不假装 warm）。"""
+    report = _STATE.get("warm_all")
+    if report is None:
+        return {"semantic": {"ok": None, "elapsed_ms": None,
+                             "error": _STATE.get("warm_error")},
+                "dense": {"ok": None, "elapsed_ms": None, "error": None,
+                          "fresh": None, "reason": "", "count": None},
+                "reranker": {"ok": None, "elapsed_ms": None, "error": None},
+                "all_ok": None, "started_at": None, "finished_at": None}
+    return report
 
 
 # ---------------------------------------------------------------- 检索逻辑
@@ -127,20 +265,75 @@ def do_search(q, k=10, type_filter="", mode="hybrid", candidate_k=0, rerank_k=0,
 
 def do_ask(q, strategy="auto", mode="hybrid", k=10, candidate_k=0, rerank_k=0,
            max_steps=6, budget=None, no_graph=False, reranker_model="",
-           allow_download=False):
+           allow_download=False, corpus_mode="hybrid_rerank", corpus_rerank=False,
+           adaptive=True, graph_policy="auto",
+           page_mode="auto", page_expand=False, evidence_budget=36000,
+           stop_policy="auto", stop_zero_streak=2, stop_min_sources=2,
+           stop_on_sufficient=False, reflect=False):
     import kb_agentic
     import kb_rag
     decision = kb_agentic.classify_query(q)
     selected = decision["strategy"] if strategy == "auto" else strategy
+    if selected != "simple":
+        # 审核 N8：这组参数在 agentic 分支没有消费方，旧实现静默忽略。
+        ignored = []
+        if mode != "hybrid":
+            ignored.append("mode")
+        if candidate_k:
+            ignored.append("candidate_k")
+        if rerank_k:
+            ignored.append("rerank_k")
+        if reranker_model:
+            ignored.append("reranker_model")
+        if ignored:
+            raise ValueError(
+                "agentic 路径不接受 " + ", ".join(ignored)
+                + "；页面召回由 page_mode 决定，L3 精排由 corpus_mode / corpus_rerank 决定。"
+                  "如需传统精排参数，请用 strategy=simple。")
+    params = {"strategy": selected, "mode": mode, "k": k,
+              "candidate_k": candidate_k, "rerank_k": rerank_k,
+              "max_steps": max_steps, "budget": budget,
+              "no_graph": bool(no_graph), "reranker_model": reranker_model,
+              "allow_download": bool(allow_download),
+              "corpus_mode": corpus_mode,
+              "corpus_rerank": bool(corpus_rerank),
+              "adaptive": bool(adaptive), "graph_policy": graph_policy,
+              "page_mode": page_mode, "page_expand": bool(page_expand),
+              "evidence_budget": int(evidence_budget),
+              "stop_policy": stop_policy,
+              "stop_zero_streak": int(stop_zero_streak),
+              "stop_min_sources": int(stop_min_sources),
+              "stop_on_sufficient": bool(stop_on_sufficient),
+              "reflect": bool(reflect)}
+    key, sig = _cache_key("ask", q, params)
+    cached = _cache_get(key)
+    if cached is not None:
+        _STATE["queries"] += 1
+        return cached
     if selected == "simple":
-        data = do_search(q, k=k, mode=mode, candidate_k=candidate_k, rerank_k=rerank_k,
-                         reranker_model=reranker_model, allow_download=allow_download)
+        data = do_search(q, k=k, mode=mode, candidate_k=candidate_k,
+                         rerank_k=rerank_k, reranker_model=reranker_model,
+                         allow_download=allow_download)
         data["classification"] = decision
-        return data
-    with _LOCK:
-        data = kb_agentic.run(q, max_steps=max_steps, budget=budget,
-                              graph_expansion=not no_graph)
-    _STATE["queries"] += 1
+    else:
+        with _LOCK:
+            data = kb_agentic.run(q, max_steps=max_steps, budget=budget,
+                                  graph_expansion=not no_graph,
+                                  corpus_mode=corpus_mode,
+                                  corpus_rerank=corpus_rerank,
+                                  adaptive=adaptive,
+                                  graph_policy=graph_policy,
+                                  page_mode=page_mode,
+                                  page_expand=page_expand,
+                                  evidence_budget=evidence_budget,
+                                  stop_policy=stop_policy,
+                                  stop_zero_streak=stop_zero_streak,
+                                  stop_min_sources=stop_min_sources,
+                                  stop_on_sufficient=stop_on_sufficient,
+                                  reflect=reflect)
+        _STATE["queries"] += 1
+    data["cache"] = {"hit": False, "index_version": sig}
+    _cache_put(key, data, sig)
     return data
 
 
@@ -150,21 +343,40 @@ def do_resolve(q):
     return {"query": q, "alias_hits": KS.resolve_aliases(q, meta.get("alias_map", {}))}
 
 
-def do_corpus(q, k=8):
+def do_corpus(q, k=8, mode="bm25", rerank=False, expand_terms=True):
     """raw 全文分块检索（首次调用会加载 100+ MB 语料索引，之后常驻）。"""
     import kb_corpus as C
     with _LOCK:
-        res = C.search(q, k=k)
+        res = C.search(q, k=k, mode=mode, rerank=rerank,
+                       expand_terms=expand_terms)
     _STATE["queries"] += 1
-    return {"mode": "corpus", "query": q, "count": len(res), "results": res}
+    return {"mode": mode, "rerank": bool(rerank),
+            "expand_terms": bool(expand_terms), "query": q,
+            "count": len(res), "results": res}
 
 
-def do_route(q, budget=None, layers=(1, 2, 3)):
-    """分层检索路由：L1 综合 / L2 文献卡 / L3 原文块。"""
+def do_route(q, budget=None, layers=(1, 2, 3), corpus_mode="hybrid_rerank",
+             corpus_rerank=False, adaptive=True,
+             page_mode="auto", page_expand=False):
+    """分层检索路由：L1 综合 / L2 文献卡 / L3 原文块（P2-1 带缓存）。"""
     import kb_route as R
+    params = {"budget": budget, "layers": list(layers),
+              "corpus_mode": corpus_mode, "corpus_rerank": bool(corpus_rerank),
+              "adaptive": bool(adaptive), "page_mode": page_mode,
+              "page_expand": bool(page_expand)}
+    key, sig = _cache_key("route", q, params)
+    cached = _cache_get(key)
+    if cached is not None:
+        _STATE["queries"] += 1
+        return cached
     with _LOCK:
-        pkg = R.route(q, budget=budget, layers=layers)
+        pkg = R.route(q, budget=budget, layers=layers,
+                      corpus_mode=corpus_mode, corpus_rerank=corpus_rerank,
+                      adaptive=adaptive, page_mode=page_mode,
+                      page_expand=page_expand)
     _STATE["queries"] += 1
+    pkg["cache"] = {"hit": False, "index_version": sig}
+    _cache_put(key, pkg, sig)
     return pkg
 
 
@@ -347,7 +559,7 @@ def do_health():
             sem_info["corpus_loaded"] = bool(C._CACHE)
     except Exception:                            # noqa: BLE001
         pass
-    return {
+    health = {
         "ok": True,
         "uptime_s": round(time.time() - _START, 1),
         "pid": os.getpid(),
@@ -357,7 +569,23 @@ def do_health():
         "queries_served": _STATE["queries"],
         "graph_loaded": _STATE["graph"] is not None,
         "semantic": sem_info,
+        "warm": warm_status(),
+        "cache": cache_status(),
     }
+    try:
+        import kb_chunk_dense as D
+        dmeta = D._read_json(D.META_PATH, {}) or {}
+        health["dense_index"] = {
+            "exists": os.path.exists(D.EMB_PATH),
+            "loaded": D._CACHE.get("emb") is not None,
+            "count": dmeta.get("count"),
+            "model": dmeta.get("model"),
+            "dim": dmeta.get("dim"),
+            "built_at": dmeta.get("built_at"),
+        }
+    except Exception as e:                       # noqa: BLE001
+        health["dense_index"] = {"error": f"{type(e).__name__}: {e}"}
+    return health
 
 
 # ---------------------------------------------------------------- HTTP
@@ -410,7 +638,11 @@ class Handler(BaseHTTPRequestHandler):
                 if C.load_corpus() is None:
                     return self._send({
                         "error": "corpus 索引缺失", "hint": "python tools/kb.py index corpus"}, 503)
-                return self._send(do_corpus(q, k=int(qs.get("k", ["8"])[0])))
+                return self._send(do_corpus(
+                    q, k=int(qs.get("k", ["8"])[0]),
+                    mode=qs.get("mode", ["bm25"])[0],
+                    rerank=qs.get("rerank", ["0"])[0] == "1",
+                    expand_terms=qs.get("no_expand", ["0"])[0] != "1"))
             if path == "/route":
                 q = qs.get("q", [""])[0]
                 if not q.strip():
@@ -421,7 +653,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not layer_arg and qs.get("no_corpus", ["0"])[0] == "1":
                     layers = (1, 2)
                 budget = K.parse_budget(qs.get("budget", [""])[0])
-                return self._send(do_route(q, budget=budget, layers=layers))
+                return self._send(do_route(
+                    q, budget=budget, layers=layers,
+                    corpus_mode=qs.get("corpus_mode", ["hybrid_rerank"])[0],
+                    corpus_rerank=qs.get("corpus_rerank", ["0"])[0] == "1",
+                    adaptive=qs.get("adaptive", ["1"])[0] != "0",
+                    page_mode=qs.get("page_mode", ["auto"])[0],
+                    page_expand=qs.get("page_expand", ["0"])[0] == "1"))
             if path == "/ask":
                 q = qs.get("q", [""])[0]
                 if not q.strip():
@@ -438,6 +676,18 @@ class Handler(BaseHTTPRequestHandler):
                     no_graph=qs.get("no_graph", ["0"])[0] == "1",
                     reranker_model=qs.get("reranker_model", [""])[0],
                     allow_download=qs.get("allow_download", ["0"])[0] == "1",
+                    corpus_mode=qs.get("corpus_mode", ["hybrid_rerank"])[0],
+                    corpus_rerank=qs.get("corpus_rerank", ["0"])[0] == "1",
+                    adaptive=qs.get("adaptive", ["1"])[0] != "0",
+                    graph_policy=qs.get("graph_policy", ["auto"])[0],
+                    page_mode=qs.get("page_mode", ["auto"])[0],
+                    page_expand=qs.get("page_expand", ["0"])[0] == "1",
+                    evidence_budget=int(qs.get("evidence_budget", ["36000"])[0] or 0),
+                    stop_policy=qs.get("stop_policy", ["auto"])[0],
+                    stop_zero_streak=int(qs.get("stop_zero_streak", ["2"])[0]),
+                    stop_min_sources=int(qs.get("stop_min_sources", ["2"])[0]),
+                    stop_on_sufficient=qs.get("stop_on_sufficient", ["0"])[0] == "1",
+                    reflect=qs.get("reflect", ["0"])[0] == "1",
                 ))
             if path == "/graph":
                 return self._send(do_graph(
@@ -480,6 +730,12 @@ class Handler(BaseHTTPRequestHandler):
                 code = 503
             else:
                 code = 503 if isinstance(e, kb_rag.RetrievalUnavailable) else 500
+                try:
+                    import kb_chunk_dense as _KD
+                    if isinstance(e, _KD.DenseUnavailable):
+                        code = 503
+                except ImportError:
+                    pass
                 if isinstance(e, ValueError):
                     code = 400
             return self._send({"error": f"{type(e).__name__}: {e}"}, code)
@@ -509,7 +765,8 @@ def request(path, port=DEFAULT_PORT, timeout=30):
 def main():
     ap = argparse.ArgumentParser(description="常驻检索服务")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--warm", action="store_true", help="启动时后台预热语义模型")
+    ap.add_argument("--warm", action="store_true",
+                    help="启动时后台预热页级语义 / 块级 BGE-M3 / CrossEncoder")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--stop", action="store_true")
     ap.add_argument("--selftest", action="store_true")
@@ -557,8 +814,9 @@ def main():
     print(f"           /route?q=&budget=5,5,8  分层上下文包（L1综合/L2文献卡/L3原文）")
     print(f"           /graph?node=<页名>&hops=1 知识图谱邻域；&path=A,B /&hubs=1 /&bridges=1 /&stats=1")
     if args.warm:
-        threading.Thread(target=warm_semantic, daemon=True).start()
-        print("     [warm] 语义模型后台预热中…（首次语义查询无需再等 21 秒）")
+        threading.Thread(target=warm_all, daemon=True).start()
+        print("     [warm] 页级语义 / 块级 BGE-M3 / CrossEncoder 后台预热中…"
+              "（/health 的 warm 字段分项报告）")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -636,6 +894,96 @@ def selftest():
     d_leaf = _path_depth_limited(chain, "C", 3)         # 叶子节点
     ok = ok and d_limited and not d_arrived and not d_leaf
     print(f"  /graph path 深度语义：depth=1 {d_limited} / depth=2 {d_arrived} / 叶子 {d_leaf}")
+
+    # P0-2：warm 状态分项结构（不实际加载模型；--warm 走 warm_all）
+    ws = warm_status()
+    warm_ok = all(k in ws for k in ("semantic", "dense", "reranker"))
+    print(f"  [{'ok' if warm_ok else 'FAIL'}] warm 状态分项："
+          f"{sorted(k for k in ws if k in ('semantic', 'dense', 'reranker'))}")
+    ok = ok and warm_ok
+
+    # P0-1/N7：/route 直接调用（L1/L2，不依赖 L3 索引）
+    rp = do_route("固态电解质界面", layers=(1, 2), corpus_mode="bm25",
+                  adaptive=False, page_mode="bm25")
+    route_ok = rp.get("counts", {}).get("L3", -1) == 0 and "intent" in rp
+    print(f"  [{'ok' if route_ok else 'FAIL'}] /route 分层包："
+          f"L1={rp.get('counts', {}).get('L1')} L2={rp.get('counts', {}).get('L2')} "
+          f"intent={rp.get('intent', {}).get('labels')}")
+    ok = ok and route_ok
+
+    # N8：agentic 不接受传统精排参数；默认参数可透传给 run
+    import kb_agentic
+    orig_run = kb_agentic.run
+    captured = {}
+
+    def _fake_run(*_a, **kw):
+        captured.update(kw)
+        return {"ok": True, "strategy": "agentic", "steps": [], "evidence": [],
+                "counts": {"L1": 0, "L2": 0, "L3": 0}, "gaps": [],
+                "warnings": [], "stop": {}}
+
+    kb_agentic.run = _fake_run
+    try:
+        d = do_ask("比较 A 与 B", strategy="agentic", corpus_mode="bm25",
+                   page_mode="bm25")
+        pass_ok = bool(d.get("ok")) and captured.get("corpus_mode") == "bm25"
+        try:
+            do_ask("比较 A 与 B", strategy="agentic", mode="bm25")
+            reject_ok = False
+        except ValueError:
+            reject_ok = True
+    finally:
+        kb_agentic.run = orig_run
+    print(f"  [{'ok' if pass_ok and reject_ok else 'FAIL'}] N8 agentic 参数："
+          f"默认透传，非默认显式拒绝")
+    ok = ok and pass_ok and reject_ok
+
+    # /corpus 直接调用（索引缺失时显式跳过；存在时必须返回结果）
+    try:
+        import kb_corpus as C
+        if C.load_corpus() is None:
+            print("  [skip] /corpus：语料索引缺失（失败路径由 /corpus 503 覆盖）")
+        else:
+            cp = do_corpus("固态电解质", k=1, mode="bm25")
+            corpus_ok = cp.get("count", 0) >= 1
+            print(f"  [{'ok' if corpus_ok else 'FAIL'}] /corpus 返回 "
+                  f"{cp.get('count')} 条")
+            ok = ok and corpus_ok
+    except Exception as exc:                      # noqa: BLE001
+        print(f"  [FAIL] /corpus：{type(exc).__name__}: {exc}")
+        ok = False
+
+    # P2-1：查询缓存命中/失效（含三套索引签名）
+    _SERVE_CACHE["data"].clear()
+    _SERVE_CACHE["hits"] = _SERVE_CACHE["misses"] = 0
+    q1 = "固态电解质界面"
+    r1 = do_route(q1, layers=(1, 2), corpus_mode="bm25", adaptive=False,
+                  page_mode="bm25")
+    r2 = do_route(q1, layers=(1, 2), corpus_mode="bm25", adaptive=False,
+                  page_mode="bm25")
+    cache_ok = (r1.get("cache", {}).get("hit") is False
+                and r2.get("cache", {}).get("hit") is True
+                and r2.get("counts") == r1.get("counts"))
+    print(f"  [{'ok' if cache_ok else 'FAIL'}] P2-1 缓存：首查 miss / 二查 hit")
+    ok = ok and cache_ok
+    import kb_agentic
+    orig_versions = kb_agentic.index_versions
+    try:
+        kb_agentic.index_versions = lambda: {"combined": "deadbeefdead"}
+        r3 = do_route(q1, layers=(1, 2), corpus_mode="bm25", adaptive=False,
+                      page_mode="bm25")
+        invalidated = r3.get("cache", {}).get("hit") is False
+    finally:
+        kb_agentic.index_versions = orig_versions
+    print(f"  [{'ok' if invalidated else 'FAIL'}] P2-1 缓存：索引签名变化 → miss")
+    ok = ok and invalidated
+    a1 = do_ask("什么是固态电解质", strategy="simple", k=1, mode="bm25")
+    a2 = do_ask("什么是固态电解质", strategy="simple", k=1, mode="bm25")
+    ask_cache_ok = (a1.get("cache", {}).get("hit") is False
+                    and a2.get("cache", {}).get("hit") is True)
+    print(f"  [{'ok' if ask_cache_ok else 'FAIL'}] P2-1 缓存：/ask simple 命中")
+    ok = ok and ask_cache_ok
+
     print("=== selftest", "PASS ===" if ok else "FAIL ===")
     return 0 if ok else 1
 

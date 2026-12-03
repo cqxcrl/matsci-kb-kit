@@ -185,13 +185,20 @@ def _get_st_model(preferred=None):
     for model_name, label in candidates:
         try:
             print(f"  加载模型: {label} ...", file=sys.stderr)
-            _ST_MODEL = SentenceTransformer(model_name)
+            # 默认只读本地缓存：与 CrossEncoder 的 local_files_only 纪律一致。
+            # 旧实现即使模型已缓存，也会先向 HF 发 HEAD 请求；断网时会 5 次
+            # 指数退避（实测每次查询多等 ~20–80 s）。首次下载必须显式授权。
+            allow_download = os.environ.get("MATSCI_ST_ALLOW_DOWNLOAD", "") == "1"
+            _ST_MODEL = SentenceTransformer(model_name,
+                                            local_files_only=not allow_download)
             _ST_MODEL_NAME = model_name
             _ST_MODELS[model_name] = _ST_MODEL
             print(f"  模型已加载: {label}", file=sys.stderr)
             return _ST_MODEL
         except Exception as e:
             print(f"  [!] 模型 {label} 加载失败: {e}", file=sys.stderr)
+            print("      [i] 默认只读本地缓存；首次下载请显式设置 "
+                  "MATSCI_ST_ALLOW_DOWNLOAD=1", file=sys.stderr)
     return None
 
 

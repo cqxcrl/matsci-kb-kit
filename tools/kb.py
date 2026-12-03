@@ -18,7 +18,8 @@ import kb_lib as K
 import kb_serve as S
 
 COMMANDS = {"ask", "search", "route", "corpus", "resolve", "stats", "doctor",
-            "index", "serve", "lit", "qc", "lint", "toolcheck", "tools", "selftest"}
+            "index", "serve", "lit", "qc", "lint", "toolcheck", "tools",
+            "eval", "eval-compare", "verify-answer", "selftest"}
 
 
 class ServiceError(RuntimeError):
@@ -56,14 +57,20 @@ def _fallback_route(args):
     layers = K.parse_layers(args.layer)
     if not args.layer and args.no_corpus:
         layers = (1, 2)
-    return R.route(args.query, budget=K.parse_budget(args.budget), layers=layers)
+    return R.route(args.query, budget=K.parse_budget(args.budget), layers=layers,
+                   corpus_mode=args.corpus_mode,
+                   corpus_rerank=args.corpus_rerank,
+                   adaptive=not args.no_adaptive,
+                   page_mode=args.page_mode, page_expand=args.page_expand)
 
 
 def _fallback_corpus(args):
     import kb_corpus as C
-    rows = C.search(args.query, k=args.k)
-    return {"schema_version": "kb.corpus.v1", "ok": True, "mode": "corpus",
-            "query": args.query, "count": len(rows), "results": rows}
+    rows = C.search(args.query, k=args.k, mode=args.mode, rerank=args.rerank,
+                    expand_terms=not args.no_expand)
+    return {"schema_version": "kb.corpus.v1", "ok": True, "mode": args.mode,
+            "rerank": bool(args.rerank), "query": args.query,
+            "count": len(rows), "results": rows}
 
 
 def _fallback_resolve(args):
@@ -97,9 +104,31 @@ def _fallback_ask(args):
             allow_download=args.allow_download)
         data["classification"] = decision
         return data
+    # 审核 N8：这组参数在 agentic 分支没有消费方，旧实现静默忽略。
+    ignored = []
+    if args.mode != "hybrid":
+        ignored.append("--mode")
+    if args.candidate_k:
+        ignored.append("--candidate-k")
+    if args.rerank_k:
+        ignored.append("--rerank-k")
+    if args.reranker_model:
+        ignored.append("--reranker-model")
+    if ignored:
+        raise ValueError(
+            "agentic 路径不接受 " + ", ".join(ignored)
+            + "；页面召回由 --page-mode 决定，L3 精排由 --corpus-mode / "
+              "--corpus-rerank 决定。如需传统精排参数，请用 --strategy simple。")
     return kb_agentic.run(args.query, plan_path=args.plan or None,
                           max_steps=args.max_steps, budget=K.parse_budget(args.budget),
-                          graph_expansion=not args.no_graph)
+                          graph_expansion=not args.no_graph,
+                          corpus_mode=args.corpus_mode,
+                          corpus_rerank=args.corpus_rerank,
+                          adaptive=not args.no_adaptive,
+                          graph_policy=args.graph_policy,
+                          page_mode=args.page_mode,
+                          page_expand=args.page_expand,
+                          evidence_budget=args.evidence_budget)
 
 
 def _delegate(module_name, argv):
@@ -154,6 +183,18 @@ def build_parser():
     ask.add_argument("--max-steps", type=int, default=6)
     ask.add_argument("--budget", default="")
     ask.add_argument("--no-graph", action="store_true")
+    ask.add_argument("--corpus-mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                     default="hybrid_rerank", help="L3 块级检索模式（默认 BGE-M3+标题前缀 hybrid_rerank）")
+    ask.add_argument("--corpus-rerank", action="store_true", help="L3 融合后过 CrossEncoder")
+    ask.add_argument("--no-adaptive", action="store_true", help="关闭按意图调整预算")
+    ask.add_argument("--graph-policy", choices=["auto", "always", "never"],
+                     default="auto", help="图扩展策略（默认 auto）")
+    ask.add_argument("--page-mode", choices=["auto", "auto_fast", "bm25", "dense", "hybrid_rrf", "hybrid"],
+                     default="auto", help="L1/L2 页面召回模式（默认 auto）")
+    ask.add_argument("--page-expand", action="store_true",
+                     help="L1/L2 也启用中文→英文学术术语扩展")
+    ask.add_argument("--evidence-budget", type=int, default=36000,
+                     help="agentic 证据字符预算（L1:L2:L3=1:2:3；0=不限，默认 36000）")
     ask.add_argument("--json", action="store_true")
     _add_rag(ask)
     _add_network(ask)
@@ -170,12 +211,24 @@ def build_parser():
     route.add_argument("--budget", default="")
     route.add_argument("--layer", default="")
     route.add_argument("--no-corpus", action="store_true")
+    route.add_argument("--corpus-mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                       default="hybrid_rerank")
+    route.add_argument("--corpus-rerank", action="store_true")
+    route.add_argument("--no-adaptive", action="store_true")
+    route.add_argument("--page-mode", choices=["auto", "auto_fast", "bm25", "dense", "hybrid_rrf", "hybrid"],
+                       default="auto")
+    route.add_argument("--page-expand", action="store_true")
     route.add_argument("--json", action="store_true")
     _add_network(route)
 
     corpus = sub.add_parser("corpus", help="原文块检索")
     corpus.add_argument("query")
     corpus.add_argument("-k", type=int, default=8)
+    corpus.add_argument("--mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                        default="bm25")
+    corpus.add_argument("--rerank", action="store_true")
+    corpus.add_argument("--no-expand", action="store_true",
+                        help="关闭中文 query 的英文学术术语扩展")
     corpus.add_argument("--json", action="store_true")
     _add_network(corpus)
 
@@ -194,10 +247,13 @@ def build_parser():
     doctor.add_argument("--allow-download", action="store_true")
 
     index = sub.add_parser("index", help="索引构建与更新")
-    index.add_argument("action", choices=["build", "add", "embed", "corpus", "stats"])
+    index.add_argument("action", choices=["build", "add", "embed", "corpus",
+                                          "chunk-embed", "stats"])
     index.add_argument("pages", nargs="*")
     index.add_argument("--full", action="store_true")
     index.add_argument("--lite", action="store_true")
+    index.add_argument("--limit", type=int, default=0)
+    index.add_argument("--batch-size", type=int, default=8)
 
     serve = sub.add_parser("serve", help="常驻检索服务")
     serve.add_argument("action", choices=["start", "status", "stop"], default="start", nargs="?")
@@ -213,6 +269,49 @@ def build_parser():
     lint.add_argument("args", nargs=argparse.REMAINDER)
     toolcheck = sub.add_parser("toolcheck", help="全库工具自检")
     toolcheck.add_argument("args", nargs=argparse.REMAINDER)
+    verify_answer = sub.add_parser("verify-answer", help="答案级验证（可选标注）")
+    verify_answer.add_argument("--answer", default="")
+    verify_answer.add_argument("--evidence", default="")
+    verify_answer.add_argument("--json", action="store_true")
+    verify_answer.add_argument("--selftest", action="store_true")
+    eval_compare = sub.add_parser("eval-compare", help="kb_eval before/after 对照")
+    eval_compare.add_argument("--before", default="")
+    eval_compare.add_argument("--after", default="")
+    eval_compare.add_argument("--categories", default="mechanism,controversy")
+    eval_compare.add_argument("--json", action="store_true")
+    eval_compare.add_argument("--selftest", action="store_true")
+    ev = sub.add_parser("eval", help="检索质量评测（gold set）")
+    ev.add_argument("--gold", default="")
+    ev.add_argument("--out", default="")
+    ev.add_argument("--paths", default="")
+    ev.add_argument("--limit", type=int, default=0)
+    ev.add_argument("--json", action="store_true")
+    ev.add_argument("--validate-gold", action="store_true")
+    ev.add_argument("--allow-stale", action="store_true")
+    ev.add_argument("--corpus-mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                    default="bm25", help="route/agentic/chunk 的 L3 块级模式")
+    ev.add_argument("--corpus-rerank", action="store_true",
+                    help="L3 融合后过 CrossEncoder")
+    ev.add_argument("--adaptive", action="store_true",
+                    help="按查询意图调整 L1/L2/L3 预算")
+    ev.add_argument("--graph-policy", choices=["auto", "always", "never"],
+                    default="auto", help="agentic 图扩展策略")
+    ev.add_argument("--page-mode", choices=["auto", "auto_fast", "bm25", "dense",
+                                            "hybrid_rrf", "hybrid"],
+                    default="auto", help="L1/L2 页面召回模式")
+    ev.add_argument("--page-expand", action="store_true",
+                    help="L1/L2 也启用中文→英文学术术语扩展")
+    ev.add_argument("--stop-policy", choices=["auto", "off"], default="auto",
+                    help="agentic 自适应停止（auto=边际/充分性；off=执行完计划）")
+    ev.add_argument("--stop-zero-streak", type=int, default=2,
+                    help="连续 new_evidence==0 多少次后停止")
+    ev.add_argument("--stop-min-sources", type=int, default=2,
+                    help="充分性判定所需的 L2 不同来源卡数")
+    ev.add_argument("--stop-on-sufficient", action="store_true",
+                    help="证据充分时提前停止（opt-in：步数约减半、MRR −0.0006；默认关）")
+    ev.add_argument("--categories", default="",
+                    help="只跑指定类别，如 mechanism,controversy")
+    ev.add_argument("--selftest", action="store_true")
     tools = sub.add_parser("tools", help="全部工具与参数的机器可读清单")
     tools.add_argument("--tool", default="")
     tools.add_argument("--json", action="store_true")
@@ -330,6 +429,23 @@ def doctor(port, check_reranker=False, allow_download=False):
     except Exception as exc:
         print(f"  [FAIL] 原文语料：{exc}")
         ok = False
+    try:
+        import kb_chunk_dense as CD
+        if os.path.exists(CD.META_PATH):
+            f = CD.check_freshness()
+            if f.get("ok"):
+                print(f"  [ok] 块级稠密：{f.get('count')} 块（L3 默认 hybrid_rerank 所需）")
+            else:
+                print(f"  [FAIL] 块级稠密不新鲜（{f.get('reason')}）；"
+                      "重建：python tools/kb.py index chunk-embed")
+                ok = False
+        else:
+            print("  [FAIL] 块级稠密索引缺失；L3 默认 hybrid_rerank 需要它："
+                  "python tools/kb.py index chunk-embed")
+            ok = False
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [FAIL] 块级稠密：{exc}")
+        ok = False
     import kb_rag
     print(f"  [config] Reranker={kb_rag.reranker_name()}（默认仅本地）")
     if check_reranker:
@@ -413,6 +529,65 @@ def main(argv=None):
             return _delegate("kb_lint", args.args)
         if args.command == "toolcheck":
             return _delegate("kb_toolcheck", args.args)
+        if args.command == "verify-answer":
+            tail = []
+            if args.answer:
+                tail += ["--answer", args.answer]
+            if args.evidence:
+                tail += ["--evidence", args.evidence]
+            if args.json:
+                tail.append("--json")
+            if args.selftest:
+                tail.append("--selftest")
+            return _delegate("kb_verify_answer", tail)
+        if args.command == "eval-compare":
+            tail = []
+            if args.before:
+                tail += ["--before", args.before]
+            if args.after:
+                tail += ["--after", args.after]
+            if args.categories:
+                tail += ["--categories", args.categories]
+            if args.json:
+                tail.append("--json")
+            if args.selftest:
+                tail.append("--selftest")
+            return _delegate("kb_eval_compare", tail)
+        if args.command == "eval":
+            tail = []
+            if args.gold:
+                tail += ["--gold", args.gold]
+            if args.out:
+                tail += ["--out", args.out]
+            if args.paths:
+                tail += ["--paths", args.paths]
+            if args.limit:
+                tail += ["--limit", str(args.limit)]
+            if args.json:
+                tail.append("--json")
+            if args.validate_gold:
+                tail.append("--validate-gold")
+            if args.allow_stale:
+                tail.append("--allow-stale")
+            tail += ["--corpus-mode", args.corpus_mode]
+            if args.corpus_rerank:
+                tail.append("--corpus-rerank")
+            if args.adaptive:
+                tail.append("--adaptive")
+            tail += ["--graph-policy", args.graph_policy]
+            tail += ["--page-mode", args.page_mode]
+            if args.page_expand:
+                tail.append("--page-expand")
+            tail += ["--stop-policy", args.stop_policy]
+            tail += ["--stop-zero-streak", str(args.stop_zero_streak)]
+            tail += ["--stop-min-sources", str(args.stop_min_sources)]
+            if args.stop_on_sufficient:
+                tail.append("--stop-on-sufficient")
+            if args.categories:
+                tail += ["--categories", args.categories]
+            if args.selftest:
+                tail.append("--selftest")
+            return _delegate("kb_eval", tail)
         if args.command == "tools":
             tail = (["--tool", args.tool] if args.tool else [])
             if args.json:
@@ -429,6 +604,15 @@ def main(argv=None):
                                  (["--add"] + args.pages) if args.pages else ["--build"])
             if args.action == "corpus":
                 return _delegate("kb_corpus", ["--build"])
+            if args.action == "chunk-embed":
+                tail = ["--build"]
+                if args.full:
+                    tail.append("--force")
+                if args.limit:
+                    tail += ["--limit", str(args.limit)]
+                if args.batch_size:
+                    tail += ["--batch-size", str(args.batch_size)]
+                return _delegate("kb_chunk_dense", tail)
             tail = []
             if args.action == "add":
                 if not args.pages:
@@ -449,12 +633,21 @@ def main(argv=None):
             data, transport = _network(args, f"/resolve?q={q}", lambda: _fallback_resolve(args))
         elif args.command == "corpus":
             q = urllib.parse.quote(args.query)
-            data, transport = _network(args, f"/corpus?q={q}&k={args.k}",
-                                       lambda: _fallback_corpus(args))
+            data, transport = _network(
+                args,
+                f"/corpus?q={q}&k={args.k}&mode={args.mode}"
+                f"&rerank={1 if args.rerank else 0}"
+                f"&no_expand={1 if args.no_expand else 0}",
+                lambda: _fallback_corpus(args))
         elif args.command == "route":
             q = urllib.parse.quote(args.query)
             path = (f"/route?q={q}&budget={args.budget}&layer={args.layer}"
-                    f"&no_corpus={1 if args.no_corpus else 0}")
+                    f"&no_corpus={1 if args.no_corpus else 0}"
+                    f"&corpus_mode={args.corpus_mode}"
+                    f"&corpus_rerank={1 if args.corpus_rerank else 0}"
+                    f"&adaptive={1 if not args.no_adaptive else 0}"
+                    f"&page_mode={args.page_mode}"
+                    f"&page_expand={1 if args.page_expand else 0}")
             data, transport = _network(args, path, lambda: _fallback_route(args))
         elif args.command == "search":
             path = (f"/search?q={urllib.parse.quote(args.query)}&k={args.k}&mode={args.mode}"
@@ -472,6 +665,13 @@ def main(argv=None):
                         f"&rerank_k={args.rerank_k}&max_steps={args.max_steps}"
                         f"&budget={urllib.parse.quote(args.budget)}"
                         f"&no_graph={1 if args.no_graph else 0}"
+                        f"&corpus_mode={args.corpus_mode}"
+                        f"&corpus_rerank={1 if args.corpus_rerank else 0}"
+                        f"&adaptive={1 if not args.no_adaptive else 0}"
+                        f"&graph_policy={args.graph_policy}"
+                        f"&page_mode={args.page_mode}"
+                        f"&page_expand={1 if args.page_expand else 0}"
+                        f"&evidence_budget={args.evidence_budget}"
                         f"&reranker_model={urllib.parse.quote(args.reranker_model)}"
                         f"&allow_download={1 if args.allow_download else 0}")
                 data, transport = _network(args, path, lambda: _fallback_ask(args))
@@ -490,7 +690,7 @@ def main(argv=None):
         else:
             print(K.json_dumps(data, ensure_ascii=False, indent=1))
         return 0
-    except (RetrievalUnavailable, ServiceError) as exc:
+    except (RetrievalUnavailable, DenseUnavailable, ServiceError) as exc:
         payload = {"schema_version": "kb.error.v1", "ok": False,
                    "error": {"type": type(exc).__name__, "message": str(exc)}}
         print(K.json_dumps(payload, ensure_ascii=False, indent=1),
@@ -502,6 +702,10 @@ def main(argv=None):
 
 
 from kb_rag import RetrievalUnavailable  # noqa: E402
+try:
+    from kb_chunk_dense import DenseUnavailable  # noqa: E402
+except ImportError:  # 理论上不会发生；保持单文件可独立运行
+    DenseUnavailable = RetrievalUnavailable
 
 if __name__ == "__main__":
     K.console_encoding()

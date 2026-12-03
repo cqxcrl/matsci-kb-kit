@@ -1,6 +1,7 @@
-# 三族白名单（Task 6 空库可用性审计后的最终清单，71 件 = 70 个 .py + 1 个数据 yaml）。
+# 三族白名单（Task 6 空库可用性审计后的最终清单，78 件 = 77 个 .py + 1 个数据 yaml）。
 # 内联结论摘要：默认 kb_init（含索引）口径的空库复审，除 caj_to_pdf.py 可选层豁免外
 # 全部 selftest/help PASS；唯一排除 qc_fix_escaped_tex.py（一次性修复器，绑活库具体页）。
+# v0.5.0 增补 7 个编排/跨语言/稠密/评测/MCP 工具（均通过 --selftest）。
 # 排除/豁免理由见 exclude.txt；索引依赖工具的审计口径见 exclude.txt 尾注。
 # 核心检索层
 kb_lib.py
@@ -75,5 +76,13 @@ qc_si_sweep.py
 qc_si_template_sweep.py
 qc_status.py
 qc_unwrap_author_links.py
+# 编排 / 跨语言 / 稠密 / 评测 / MCP（v0.5.0）
+kb_intent.py
+kb_terms.py
+kb_chunk_dense.py
+kb_verify_answer.py
+kb_eval.py
+kb_eval_compare.py
+kb_mcp_server.py
 # 数据文件
 journals-multidisciplinary.yaml

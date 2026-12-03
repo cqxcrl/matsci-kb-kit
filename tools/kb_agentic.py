@@ -7,35 +7,35 @@ import os
 import re
 import sys
 import json
+import time
+import hashlib
 import argparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import kb_lib as K
+import kb_intent as I
 
 SCHEMA_VERSION = "kb.agentic.v1"
-COMPLEX_RE = re.compile(
-    r"对比|比较|机制|为什么|争议|差异|趋势|多跳|关联|证据|综述|评估|核对|原文|出处|"
-    r"compare|comparison|why|mechanism|controvers|evidence|trend|versus|\bvs\b", re.I)
-SIMPLE_RE = re.compile(r"是什么|定义|别名|哪个|谁|多少|数值|列表|列出|what is|define|list", re.I)
+# 兼容别名：真源在 kb_intent（2026-11-20 审核 P0-1）。
+COMPLEX_RE = I.COMPLEX_RE
+SIMPLE_RE = I.SIMPLE_RE
+MULTIHOP_RE = I.MULTIHOP_RE
+
+
+def _graph_decision(query, plan, graph_policy):
+    """兼容包装：图扩展门控（真源 kb_intent.graph_decision）。"""
+    return I.graph_decision(query, plan, graph_policy)
 
 
 def classify_query(query):
-    q = query.strip()
-    complex_hits = COMPLEX_RE.findall(q)
-    clauses = [x for x in re.split(r"[，。；;？?！!\n]+", q) if x.strip()]
-    if complex_hits or len(clauses) > 1 or len(q) > 48:
-        reasons = []
-        if complex_hits:
-            reasons.append("含综合/比较/核验意图")
-        if len(clauses) > 1:
-            reasons.append("包含多个子问题")
-        if len(q) > 48:
-            reasons.append("查询较长，需控制检索深度")
-        return {"strategy": "agentic", "reasons": reasons}
-    return {"strategy": "simple",
-            "reasons": ["短查询且未出现综合意图" if not SIMPLE_RE.search(q)
-                        else "事实/定义型查询"]}
+    """兼容包装：入口 simple/agentic（真源 kb_intent.entry_decision）。"""
+    return I.entry_decision(query)
+
+
+def _split_key(text):
+    """用于子查询去重的归一化：忽略空白与中英文标点，避免“R01？”与“R01”跑两遍。"""
+    return re.sub(r"[\s，。；;？?！!、]+", "", str(text or ""))
 
 
 def _split_query(query, max_subqueries):
@@ -45,13 +45,16 @@ def _split_query(query, max_subqueries):
         if len(m) > 1:
             parts = [x.strip() for x in m if x.strip()]
     out = [query]
+    seen = {_split_key(query)}
     for part in parts:
-        if part != query and len(part) >= 2 and part not in out:
+        key = _split_key(part)
+        if len(part) >= 2 and key and key not in seen:
+            seen.add(key)
             out.append(part)
     return out[:max_subqueries]
 
 
-def load_plan(path, query, max_subqueries=5):
+def load_plan(path, query, max_subqueries=5, allow_empty=False):
     if not path:
         return {"planner": "deterministic", "subqueries": _split_query(query, max_subqueries)}
     with open(path, encoding="utf-8") as f:
@@ -60,8 +63,10 @@ def load_plan(path, query, max_subqueries=5):
         raise ValueError("plan 顶层必须是 JSON 对象，例如 "
                          "{\"subqueries\": [\"...\"], \"reason\": \"...\"}")
     subqueries = obj.get("subqueries")
-    if not isinstance(subqueries, list) or not subqueries:
-        raise ValueError("plan.subqueries 必须是非空字符串数组")
+    if not isinstance(subqueries, list) or (not subqueries and not allow_empty):
+        raise ValueError("plan.subqueries 必须是非空字符串数组"
+                         + ("（reflect 计划允许空数组表示无需修订）"
+                            if allow_empty else ""))
     if not all(isinstance(x, str) and x.strip() for x in subqueries):
         raise ValueError("plan.subqueries 必须全部是非空字符串")
     if len(subqueries) > max_subqueries:
@@ -110,34 +115,491 @@ def _graph_frontier(evidence, limit=2):
     return frontier[:limit]
 
 
-def run(query, plan_path=None, max_steps=6, budget=None, graph_expansion=True):
+def _signature(paths):
+    rows = []
+    for path in paths:
+        try:
+            st = os.stat(path)
+            rows.append([os.path.basename(path), int(st.st_mtime), st.st_size])
+        except OSError:
+            rows.append([os.path.basename(path), None, None])
+    return rows
+
+
+def index_versions():
+    """三套索引的签名组合（审核 N6：页级 / 语料 / 块级稠密）。"""
+    import kb_corpus as C
+    import kb_chunk_dense as D
+    parts = {
+        "page": _signature([K.META_PATH, K.BM25_PATH, K.META_FM_PATH, K.FULL_PATH]),
+        "corpus": _signature([C.CHUNKS_PATH, C.BM25_PATH, C.META_PATH]),
+        "dense": _signature([D.CHUNKS_PATH, D.EMB_PATH, D.MAP_PATH, D.META_PATH]),
+    }
+    blob = json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return {"combined": hashlib.sha1(blob).hexdigest()[:12], "components": parts}
+
+
+def _l2_source_names(evidence):
+    return {str(x.get("name") or x.get("path")) for x in evidence
+            if x.get("layer") == "L2" and (x.get("name") or x.get("path"))}
+
+
+def evidence_sufficiency(evidence, steps, min_sources=2, require_l3=True):
+    """证据充分性（审核 §10.6 #3）：L2 不同 source 卡 + L3 + 无低置信。"""
+    l2 = _l2_source_names(evidence)
+    l3 = sum(1 for x in evidence if x.get("layer") == "L3")
+    low = any((s.get("signal") or {}).get("low_confidence") for s in steps)
+    return {
+        "sufficient": (len(l2) >= max(1, int(min_sources))
+                       and (l3 >= 1 or not require_l3)
+                       and not low),
+        "l2_sources": len(l2),
+        "l3_chunks": l3,
+        "low_confidence": bool(low),
+        "min_sources": max(1, int(min_sources)),
+        "require_l3": bool(require_l3),
+    }
+
+
+NUM_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)\s*"
+    r"(mAh\s*/\s*g|mAh\s*g-1|Wh\s*/\s*kg|mA\s*/\s*cm2|mA\s*/\s*cm²|A\s*/\s*cm2|"
+    r"S\s*/\s*cm|F\s*/\s*g|mg\s*/\s*cm2|mAh|mA|mV|Wh|MPa|GPa|meV|eV|"
+    r"°C|℃|%|h|小时|nm|µm|μm|V|K)(?![A-Za-z])", re.I)
+
+UNIT_NORMAL = {
+    "mah/g": "mAh/g", "mah g-1": "mAh/g", "wh/kg": "Wh/kg",
+    "ma/cm2": "mA/cm2", "ma/cm²": "mA/cm2", "a/cm2": "A/cm2",
+    "s/cm": "S/cm", "f/g": "F/g", "mg/cm2": "mg/cm2",
+    "mah": "mAh", "ma": "mA", "mv": "mV", "wh": "Wh",
+    "mpa": "MPa", "gpa": "GPa", "mev": "meV", "ev": "eV",
+    "°c": "°C", "℃": "°C", "%": "%", "h": "h", "小时": "h",
+    "nm": "nm", "µm": "µm", "μm": "µm", "v": "V", "k": "K",
+}
+
+CONTEXT_PATTERNS = (
+    ("C-rate", re.compile(r"(-?\d+(?:\.\d+)?)\s*C\b", re.I)),
+    ("temperature", re.compile(r"(-?\d+(?:\.\d+)?)\s*(?:°C|℃|K)\b", re.I)),
+    ("voltage", re.compile(r"(-?\d+(?:\.\d+)?)\s*V\b", re.I)),
+    ("cycles", re.compile(r"(\d+)\s*(?:圈|cycles?|次)\b", re.I)),
+    ("current", re.compile(r"(\d+(?:\.\d+)?)\s*(?:mA|A)\s*/\s*cm", re.I)),
+)
+
+# 只对“可比的性能量”判冲突；电压/温度/电流常以窗口或范围出现，误报率高，不判。
+CONFLICT_UNITS = {"mAh/g", "Wh/kg", "mAh", "%", "h"}
+
+
+def _in_range(text, span):
+    left = str(text or "")[max(0, span[0] - 14):span[0]]
+    right = str(text or "")[span[1]:span[1] + 14]
+    return bool(re.search(r"\d\s*[-–—~至]\s*$", left)
+                or re.match(r"\s*[-–—~]\s*\d", right))
+
+
+def _norm_unit(unit):
+    key = re.sub(r"\s+", " ", str(unit or "")).strip().lower()
+    return UNIT_NORMAL.get(key, key)
+
+
+def _extract_numbers(text):
+    out = []
+    for m in NUM_UNIT_RE.finditer(str(text or "")):
+        try:
+            value = float(m.group(1))
+        except ValueError:
+            continue
+        out.append({"value": value, "unit": _norm_unit(m.group(2)),
+                    "span": (m.start(), m.end())})
+    return out
+
+
+def _context_keys(text, span):
+    window = str(text or "")[max(0, span[0] - 40): span[1] + 40]
+    keys = set()
+    for name, pat in CONTEXT_PATTERNS:
+        for m in pat.finditer(window):
+            keys.add(name + ":" + m.group(1))
+    return keys
+
+
+def _numbers_close(a, b):
+    return abs(a - b) <= max(0.1, 0.05 * max(abs(a), abs(b)))
+
+
+def evidence_diversity(evidence):
+    """来源多样性与 L2↔L3 机械冲突（审核 P1-3：只做数字/单位可比对的情形）。
+
+    · 单源：L3 块按其 source_page 计数，只出现 1 次且含数字的块 → single_source_claims；
+    · 冲突：同一 source_page 的 L2 summary 与 L3 文本，同单位、双方该单位唯一值、
+      且上下文键（C-rate/温度/电压/圈数/电流密度）有交集，值差超出容差才判冲突。
+      上下文不同（如 0.1C vs 5C）视为互补，不判冲突。
+    """
+    l2 = [x for x in evidence if x.get("layer") == "L2"]
+    l3 = [x for x in evidence if x.get("layer") == "L3"]
+    l2_sources = {str(x.get("name") or x.get("path")) for x in l2
+                  if x.get("name") or x.get("path")}
+    l3_pages = {str(x.get("source_page") or x.get("path")) for x in l3
+                if x.get("source_page") or x.get("path")}
+    page_counts = {}
+    for item in l3:
+        page = str(item.get("source_page") or item.get("path"))
+        page_counts[page] = page_counts.get(page, 0) + 1
+
+    single = []
+    for item in l3:
+        page = str(item.get("source_page") or item.get("path"))
+        text = str(item.get("text") or item.get("snippet") or "")
+        nums = _extract_numbers(text)
+        if page_counts.get(page) == 1 and nums:
+            single.append({
+                "source_page": page,
+                "path": item.get("path"),
+                "line_start": item.get("line_start"),
+                "line_end": item.get("line_end"),
+                "snippet": str(item.get("snippet") or text)[:120],
+                "numbers": [f"{n['value']:g} {n['unit']}" for n in nums[:6]],
+            })
+
+    conflicts = []
+    seen_conflicts = set()
+    for l2item in l2:
+        page = str(l2item.get("name") or l2item.get("path"))
+        l2_text = str(l2item.get("summary") or "")
+        l2_nums = _extract_numbers(l2_text)
+        if not l2_nums:
+            continue
+        for l3item in l3:
+            if str(l3item.get("source_page") or l3item.get("path")) != page:
+                continue
+            l3_text = str(l3item.get("text") or l3item.get("snippet") or "")
+            l3_nums = _extract_numbers(l3_text)
+            if not l3_nums:
+                continue
+            for a in l2_nums:
+                if a["unit"] not in CONFLICT_UNITS:
+                    continue
+                a_same = [x for x in l2_nums if x["unit"] == a["unit"]]
+                b_same = [x for x in l3_nums if x["unit"] == a["unit"]]
+                if len(a_same) != 1 or not b_same:
+                    continue
+                if _in_range(l2_text, a["span"]):
+                    continue
+                ctx_a = _context_keys(l2_text, a["span"])
+                if not ctx_a:
+                    continue
+                for b in b_same:
+                    if _numbers_close(a["value"], b["value"]):
+                        continue
+                    if _in_range(l3_text, b["span"]):
+                        continue
+                    ctx_b = _context_keys(l3_text, b["span"])
+                    if not ctx_b or not (ctx_a & ctx_b):
+                        continue
+                    key = (page, a["unit"], round(a["value"], 4),
+                           round(b["value"], 4))
+                    if key in seen_conflicts:
+                        continue
+                    seen_conflicts.add(key)
+                    conflicts.append({
+                        "source_page": page,
+                        "unit": a["unit"],
+                        "l2_value": f"{a['value']:g} {a['unit']}",
+                        "l3_value": f"{b['value']:g} {b['unit']}",
+                        "context": sorted(ctx_a & ctx_b),
+                        "l2_path": l2item.get("path"),
+                        "l3_path": l3item.get("path"),
+                        "l3_line_start": l3item.get("line_start"),
+                        "l3_line_end": l3item.get("line_end"),
+                        "l2_quote": l2_text[:120],
+                        "l3_quote": str(l3item.get("snippet") or l3_text)[:120],
+                    })
+                    break
+    return {
+        "source_diversity": {
+            "l2_cards": len(l2_sources),
+            "l3_source_pages": len(l3_pages),
+            "l3_chunks": len(l3),
+            "single_source_chunks": len(single),
+        },
+        "single_source_claims": single[:20],
+        "l2_l3_conflicts": conflicts[:10],
+        "note": ("单源=同一 L3 source_page 在 evidence 中只出现一次且含数字；"
+                 "冲突=同 source_page、同单位、上下文键有交集且数值差异超出容差。"
+                 "不同上下文（如不同倍率）视为互补，不判冲突。"),
+    }
+
+
+EVIDENCE_BUDGET_DEFAULT = 0          # 0=不限；CLI/MCP 默认 36000，评测保持全量
+L3_MAX_PER_SOURCE = 2
+_EVIDENCE_TEXT_FIELD = {"L1": "summary", "L2": "summary", "L3": "text"}
+
+
+def _evidence_chars(evidence):
+    total = 0
+    for item in evidence:
+        field = _EVIDENCE_TEXT_FIELD.get(item.get("layer"))
+        if field:
+            total += len(str(item.get(field) or ""))
+    return total
+
+
+def shape_evidence(evidence, budget_chars=EVIDENCE_BUDGET_DEFAULT,
+                   l3_max_per_source=L3_MAX_PER_SOURCE):
+    """按层字符上限裁剪给 synthesis 的证据（P1-5）。
+
+    · budget_chars=0 表示不限（评测/兼容路径）；
+    · L1:L2:L3 预算按 1:2:3 分配；
+    · L3 先按 source_page 限流（默认最多 2 块），再受字符上限约束；
+    · 任何截断/丢弃都写入 meta，并在 item 上标 truncated，不静默。
+    """
+    original = _evidence_chars(evidence)
+    if not budget_chars or int(budget_chars) <= 0:
+        return list(evidence), {
+            "enabled": False, "budget_chars": 0,
+            "original_chars": original, "kept_chars": original,
+            "truncated_items": 0, "dropped_items": 0,
+            "dropped_l3_duplicates": 0,
+            "l3_max_per_source": int(l3_max_per_source),
+            "note": "证据预算未启用（budget=0）；synthesis 收到全量证据。",
+        }
+    budget_chars = int(budget_chars)
+    caps = {"L1": budget_chars // 6,
+            "L2": budget_chars * 2 // 6,
+            "L3": budget_chars * 3 // 6}
+    kept, used = [], {"L1": 0, "L2": 0, "L3": 0}
+    kept_items = {"L1": 0, "L2": 0, "L3": 0}
+    truncated = dropped = dropped_l3 = 0
+    seen_sources = {}
+    for item in evidence:
+        layer = item.get("layer")
+        field = _EVIDENCE_TEXT_FIELD.get(layer)
+        if not field:
+            kept.append(item)
+            continue
+        if layer == "L3" and int(l3_max_per_source) > 0:
+            source = str(item.get("source_page") or item.get("path") or "")
+            n = seen_sources.get(source, 0)
+            if n >= int(l3_max_per_source):
+                dropped += 1
+                dropped_l3 += 1
+                continue
+            seen_sources[source] = n + 1
+        remaining = caps[layer] - used[layer]
+        text = str(item.get(field) or "")
+        if remaining <= 0 or (len(text) > remaining and remaining < 40):
+            dropped += 1
+            continue
+        row = dict(item)
+        if len(text) > remaining:
+            row[field] = text[:remaining]
+            row["truncated"] = True
+            row["original_chars"] = len(text)
+            truncated += 1
+            used[layer] += remaining
+        else:
+            row["truncated"] = False
+            used[layer] += len(text)
+        kept_items[layer] += 1
+        kept.append(row)
+    return kept, {
+        "enabled": True, "budget_chars": budget_chars, "caps": caps,
+        "original_chars": original, "kept_chars": sum(used.values()),
+        "kept_items": kept_items, "truncated_items": truncated,
+        "dropped_items": dropped, "dropped_l3_duplicates": dropped_l3,
+        "l3_max_per_source": int(l3_max_per_source),
+        "note": ("分层字符上限 L1:L2:L3=1:2:3；L3 按 source_page 最多保留 "
+                 f"{int(l3_max_per_source)} 块；truncated/dropped 均已显式记录。"),
+    }
+
+
+def run(query, plan_path=None, max_steps=6, budget=None, graph_expansion=True,
+        corpus_mode="hybrid_rerank", corpus_rerank=False,
+        adaptive=True, graph_policy="auto",
+        page_mode="auto", page_expand=False,
+        stop_policy="auto", stop_zero_streak=2, stop_min_sources=2,
+        stop_on_sufficient=False, reflect=False, reflect_plan=None,
+        evidence_budget=EVIDENCE_BUDGET_DEFAULT):
     import kb_route as R
-    decision = classify_query(query)
+    if graph_policy not in ("auto", "always", "never"):
+        raise ValueError("graph_policy 必须是 auto / always / never")
+    if stop_policy not in ("auto", "off"):
+        raise ValueError("stop_policy 必须是 auto / off")
+    zero_limit = max(1, int(stop_zero_streak))
+    min_sources = max(1, int(stop_min_sources))
+    prof = I.profile(query)
+    decision = prof["entry"]
+    base_layers = tuple(prof.get("layers") or (1, 2, 3))
+    require_l3 = 3 in base_layers
     plan = load_plan(plan_path, query)
-    budget = dict(R.DEFAULT_BUDGET, **(budget or {}))
+    revised_plan = (load_plan(reflect_plan, query, allow_empty=True)
+                    if reflect_plan else None)
+    reflect_info = {
+        "requested": bool(reflect or reflect_plan),
+        "plan": reflect_plan or None,
+        "executed": False,
+        "subqueries": 0,
+        "reason": None,
+    }
+    base_budget = dict(R.DEFAULT_BUDGET, **(budget or {}))
+    explicit_budget = budget is not None
     evidence = []
     seen = {}
     steps = []
     warnings = []
+    l3_available = True
+    l3_error = None
+    executed_subqueries = 0
+    plan_budget_hit = False
+    early_stop = None
+    zero_streak = 0
+    graph_added_total = 0
+    index_version = index_versions()
+
+    def _route_pkg(subquery, sub_budget, layers):
+        """跑一次 route；L3 索引缺失时显式降级并记录 gap 原因（N1）。"""
+        nonlocal l3_available, l3_error
+        layers = tuple(layers)
+        t0 = time.perf_counter()
+        l3_note = None
+        try:
+            pkg = R.route(subquery, budget=sub_budget, layers=layers,
+                          corpus_mode=corpus_mode, corpus_rerank=corpus_rerank,
+                          adaptive=False, page_mode=page_mode,
+                          page_expand=page_expand)
+        except R.RouteUnavailable as exc:
+            if 3 not in layers:
+                raise
+            l3_available = False
+            l3_error = str(exc)
+            l3_note = l3_error
+            pkg = R.route(subquery, budget=sub_budget,
+                          layers=tuple(x for x in layers if x != 3),
+                          corpus_mode=corpus_mode, corpus_rerank=corpus_rerank,
+                          adaptive=False, page_mode=page_mode,
+                          page_expand=page_expand)
+        elapsed = round((time.perf_counter() - t0) * 1000, 1)
+        return pkg, elapsed, l3_note
+
+    def _step(kind, subquery, added, pkg, elapsed, intents, sub_budget, l3_note,
+              layers=None):
+        return {
+            "kind": kind, "query": subquery, "new_evidence": added,
+            "elapsed_ms": elapsed,
+            "retrieval": "route" if kind in ("retrieve", "reflect") else "graph",
+            "tool": "graph" if kind == "graph-expand" else "route",
+            "layers": list(layers or []),
+            "rerank_applied": bool(
+                ((pkg.get("corpus") or {}).get("rerank"))
+                or ((pkg.get("page") or {}).get("mode") == "hybrid")),
+            "page_mode": (pkg.get("page") or {}).get("mode"),
+            "corpus_mode": (pkg.get("corpus") or {}).get("mode"),
+            "index_version": index_version["combined"],
+            "cache_hit": False,          # P2-1 查询缓存尚未实现；不虚报
+            "l3_error": l3_note,
+            "budget": sub_budget, "intents": intents,
+            "counts": pkg.get("counts"), "signal": pkg.get("signal"),
+        }
+
+    def _layers():
+        ls = tuple(base_layers)
+        if not l3_available:
+            ls = tuple(x for x in ls if x != 3)
+        return ls
 
     for subquery in plan["subqueries"]:
         if len(steps) >= max_steps:
+            plan_budget_hit = True
             break
-        pkg = R.route(subquery, budget=budget, layers=(1, 2, 3))
+        if adaptive and not explicit_budget:
+            sub_budget, intents = I.budget_for(subquery)
+        else:
+            sub_budget, intents = dict(base_budget), []
+        layers = _layers()
+        pkg, elapsed, l3_note = _route_pkg(subquery, sub_budget, layers)
         added = _merge_evidence(evidence, seen, pkg, subquery)
-        steps.append({"kind": "retrieve", "query": subquery, "new_evidence": added,
-                      "counts": pkg.get("counts"), "signal": pkg.get("signal")})
+        steps.append(_step("retrieve", subquery, added, pkg, elapsed,
+                           intents, sub_budget, l3_note, layers=layers))
+        executed_subqueries += 1
+        if added == 0:
+            zero_streak += 1
+        else:
+            zero_streak = 0
+        # 只在还有未执行子查询时提前停；最后一个子查询的零边际不算“提前”。
+        if (stop_policy == "auto"
+                and executed_subqueries < len(plan["subqueries"])):
+            if zero_streak >= zero_limit:
+                early_stop = "marginal_zero"
+                break
+            if stop_on_sufficient:
+                suff_now = evidence_sufficiency(
+                    evidence, steps, min_sources=min_sources,
+                    require_l3=require_l3)
+                if suff_now["sufficient"]:
+                    early_stop = "sufficient_evidence"
+                    break
 
-    if graph_expansion and len(steps) < max_steps:
+    policy = "never" if not graph_expansion else graph_policy
+    expand, graph_reason = I.graph_decision(query, plan, policy,
+                                            labels=prof["labels"])
+    graph_expanded = False
+    graph_exhausted = False
+    step_cap_hit = False
+    if expand and len(steps) < max_steps:
+        graph_expanded = True
         for name in _graph_frontier(evidence):
             if len(steps) >= max_steps:
+                step_cap_hit = True
                 break
-            pkg = R.route(name, budget={"L1": 2, "L2": 2, "L3": 0}, layers=(1, 2))
+            graph_budget = {"L1": 2, "L2": 3, "L3": 0}
+            pkg, elapsed, l3_note = _route_pkg(name, graph_budget, (1, 2))
             added = _merge_evidence(evidence, seen, pkg, name)
-            steps.append({"kind": "graph-expand", "query": name, "new_evidence": added,
-                          "counts": pkg.get("counts"), "signal": pkg.get("signal")})
+            graph_added_total += added
+            steps.append(_step("graph-expand", name, added, pkg, elapsed,
+                               ["graph-expand"], graph_budget, l3_note,
+                               layers=(1, 2)))
             if added == 0:
+                graph_exhausted = True
                 break
+
+    if revised_plan is not None and not revised_plan["subqueries"]:
+        reflect_info["reason"] = "no_change"
+    elif revised_plan is not None and len(steps) < max_steps:
+        reflect_info["executed"] = True
+        reflect_done = 0
+        for subquery in revised_plan["subqueries"]:
+            if len(steps) >= max_steps:
+                reflect_info["reason"] = "no_budget"
+                break
+            if adaptive and not explicit_budget:
+                sub_budget, intents = I.budget_for(subquery)
+            else:
+                sub_budget, intents = dict(base_budget), []
+            layers = _layers()
+            pkg, elapsed, l3_note = _route_pkg(subquery, sub_budget, layers)
+            added = _merge_evidence(evidence, seen, pkg, subquery)
+            steps.append(_step("reflect", subquery, added, pkg, elapsed,
+                               ["reflect"] + list(intents), sub_budget, l3_note,
+                               layers=layers))
+            reflect_done += 1
+            if added == 0:
+                zero_streak += 1
+            else:
+                zero_streak = 0
+            if (stop_policy == "auto"
+                    and reflect_done < len(revised_plan["subqueries"])):
+                if zero_streak >= zero_limit:
+                    reflect_info["reason"] = "marginal_zero"
+                    break
+                if stop_on_sufficient and evidence_sufficiency(
+                        evidence, steps, min_sources=min_sources,
+                        require_l3=require_l3)["sufficient"]:
+                    reflect_info["reason"] = "sufficient_evidence"
+                    break
+        reflect_info["subqueries"] = reflect_done
+        if reflect_info["reason"] is None:
+            reflect_info["reason"] = "completed"
+    elif revised_plan is not None:
+        reflect_info["reason"] = "no_budget"
 
     counts = {layer: sum(1 for x in evidence if x.get("layer") == layer)
               for layer in ("L1", "L2", "L3")}
@@ -145,12 +607,106 @@ def run(query, plan_path=None, max_steps=6, budget=None, graph_expansion=True):
     if not counts["L2"]:
         gaps.append("没有文献卡证据，不能形成有来源支撑的综合结论")
     if not counts["L3"]:
-        gaps.append("没有原文块证据，需补充原文核验")
+        if not require_l3:
+            warnings.append("定义型查询按工具选择跳过 L3 原文层（layers=1,2）")
+        else:
+            gaps.append(("原文层不可用，结论缺少逐字原文核验：" + l3_error)
+                        if l3_error else "没有原文块证据，需补充原文核验")
+    if plan_budget_hit:
+        gaps.append("达到步骤预算，仍有子查询未执行")
+    if l3_error:
+        warnings.append("L3 原文层不可用，已显式降级为 L1/L2：" + l3_error)
     weak = [s for s in steps if (s.get("signal") or {}).get("low_confidence")]
     if weak:
         warnings.append(f"{len(weak)} 个子查询低置信，应视为可能的知识空白")
-    if len(steps) >= max_steps and len(plan["subqueries"]) > len(steps):
-        gaps.append("达到步骤预算，仍有子查询未执行")
+
+    sufficiency = evidence_sufficiency(evidence, steps, min_sources=min_sources,
+                                       require_l3=require_l3)
+    diversity = evidence_diversity(evidence)
+    remaining_subqueries = max(0, len(plan["subqueries"]) - executed_subqueries)
+    if early_stop == "marginal_zero":
+        warnings.append(
+            f"边际收益连续 {zero_limit} 次为 0，提前停止；"
+            f"剩余 {remaining_subqueries} 个子查询未执行（记 warning，不记 gap）")
+    elif early_stop == "sufficient_evidence":
+        warnings.append(
+            f"证据已充分（L2 {sufficiency['l2_sources']} 张不同来源卡，"
+            f"L3 {sufficiency['l3_chunks']} 条），提前停止；"
+            f"剩余 {remaining_subqueries} 个子查询未执行")
+
+    reflection_request = None
+    if reflect and revised_plan is None:
+        remaining_steps = max(0, max_steps - len(steps))
+        if remaining_steps > 0:
+            reflect_info["reason"] = "requested"
+            evidence_summary = []
+            for item in evidence[:8]:
+                layer = item.get("layer")
+                if layer in ("L1", "L2"):
+                    evidence_summary.append({
+                        "layer": layer,
+                        "name": item.get("name"),
+                        "path": item.get("path"),
+                        "summary": str(item.get("summary") or "")[:160],
+                    })
+                else:
+                    evidence_summary.append({
+                        "layer": layer,
+                        "path": item.get("path"),
+                        "line_start": item.get("line_start"),
+                        "line_end": item.get("line_end"),
+                        "source_page": item.get("source_page"),
+                        "snippet": str(item.get("snippet") or "")[:160],
+                    })
+            reflection_request = {
+                "schema_version": "kb.reflection-request.v1",
+                "query": query,
+                "goal": "基于 evidence_summary 判断是否需要修订子查询；只返回 JSON。",
+                "recommended": (not sufficiency["sufficient"]) or bool(gaps),
+                "max_subqueries": 5,
+                "remaining_steps": remaining_steps,
+                "counts": counts,
+                "gaps": gaps,
+                "sufficiency": sufficiency,
+                "evidence_summary": evidence_summary,
+                "response_schema": {"subqueries": ["..."], "reason": "..."},
+                "instructions": [
+                    "subqueries 必须是非空字符串数组，最多 5 条；若无须修订可返回空数组。",
+                    "不得引入库外事实；每条子查询应能由本库证据回答。",
+                    "调用方把返回 JSON 写入文件，再用 --reflect-plan 重跑；"
+                    "库内不调用任何厂商 API。",
+                ],
+            }
+        else:
+            reflect_info["reason"] = "no_budget"
+
+    # 停止语义（审核 N2；2026-11-21 修正标注）：
+    # plan_completed  = 计划内子查询全部执行完、预算未耗尽（最常见的正常结束）
+    # graph_exhausted = 图扩展新增为 0 而停
+    # sufficient_evidence / marginal_zero 只用于**真正的提前停止**
+    if plan_budget_hit or step_cap_hit:
+        stop_reason = "budget"
+    elif early_stop:
+        stop_reason = early_stop
+    elif graph_exhausted:
+        stop_reason = "graph_exhausted"
+    elif reflection_request is not None:
+        stop_reason = "reflect_requested"
+    else:
+        stop_reason = "plan_completed"
+
+    low_conf_n = len(weak)
+    confidence = {
+        "structurally_complete": not gaps,
+        "sufficient_evidence": bool(sufficiency["sufficient"]),
+        "low_confidence_steps": low_conf_n,
+        "single_source_claims": len(diversity.get("single_source_claims") or []),
+        "l2_l3_conflicts": len(diversity.get("l2_l3_conflicts") or []),
+        "note": ("structurally_complete 只表示有 L2/L3 且预算未耗尽，"
+                 "不保证证据与问题相关；low_confidence_steps / "
+                 "single_source_claims / l2_l3_conflicts 任一非空时，"
+                 "synthesis 必须降级表述。"),
+    }
 
     result = {
         "schema_version": SCHEMA_VERSION,
@@ -158,16 +714,67 @@ def run(query, plan_path=None, max_steps=6, budget=None, graph_expansion=True):
         "status": "partial" if gaps else "ready_for_synthesis",
         "strategy": "agentic",
         "query": query,
+        "intent": {"labels": prof["labels"], "primary": prof["primary"],
+                   "budget": prof["budget"], "page": prof["page"],
+                   "reason": prof["reason"]},
+        "tool_selection": {"labels": prof["labels"],
+                           "layers": list(base_layers),
+                           "tools": list(prof["tools"]),
+                           "definition_like": bool(
+                               prof["structural"]["definition_like"])},
+        "corpus": {"mode": corpus_mode,
+                   "rerank": bool(corpus_rerank or corpus_mode == "hybrid_rerank"),
+                   "l3_available": l3_available},
+        "page": {"requested": page_mode, "expand": bool(page_expand)},
+        "adaptive": {"enabled": bool(adaptive), "explicit_budget": explicit_budget,
+                     "base_budget": base_budget},
+        "graph": {"policy": policy, "expanded": graph_expanded,
+                  "reason": graph_reason, "added": graph_added_total},
+        "reflect": reflect_info,
+        "reflection_request": reflection_request,
+        "diversity": diversity,
+        "confidence": confidence,
+        "completion": ("structurally_complete" if not gaps else "structural_gaps"),
         "classification": decision,
         "plan": plan,
         "steps": steps,
+        "index_version": index_version,
         "evidence": evidence,
         "counts": counts,
         "gaps": gaps,
         "warnings": warnings,
         "stop": {"max_steps": max_steps, "executed_steps": len(steps),
-                 "reason": "budget" if len(steps) >= max_steps else "frontier_exhausted"},
+                 "planned_subqueries": len(plan["subqueries"]),
+                 "executed_subqueries": executed_subqueries,
+                 "remaining_subqueries": remaining_subqueries,
+                 "policy": stop_policy,
+                 "stopped_early": bool(early_stop),
+                 "early_stop": early_stop,
+                 "zero_streak": zero_streak,
+                 "zero_streak_limit": zero_limit,
+                 "min_sources": min_sources,
+                 "stop_on_sufficient": bool(stop_on_sufficient),
+                 "sufficient_evidence": bool(sufficiency["sufficient"]),
+                 "sufficiency": sufficiency,
+                 "reflect": reflect_info["reason"],
+                 "plan_budget_hit": plan_budget_hit,
+                 "step_cap_hit": step_cap_hit,
+                 "reason": stop_reason},
     }
+    shaped_evidence, evidence_meta = shape_evidence(
+        evidence, budget_chars=evidence_budget)
+    digest = {
+        "L1": [str(x.get("name") or x.get("path")) for x in shaped_evidence
+               if x.get("layer") == "L1"][:5],
+        "L2": [str(x.get("name") or x.get("path")) for x in shaped_evidence
+               if x.get("layer") == "L2"][:5],
+        "L3": [f"{x.get('path')}:{x.get('line_start')}-{x.get('line_end')}"
+               for x in shaped_evidence if x.get("layer") == "L3"][:5],
+        "note": "每层前 5 条，仅作目录；正文与截断状态见 evidence。",
+    }
+    if evidence_meta["enabled"]:
+        result["evidence"] = shaped_evidence
+    result["evidence_budget"] = evidence_meta
     result["synthesis_request"] = {
         "schema_version": "kb.synthesis-request.v1",
         "query": query,
@@ -176,9 +783,21 @@ def run(query, plan_path=None, max_steps=6, budget=None, graph_expansion=True):
             "L1 是本库综合，L2 是单篇主张，L3 是原文字面证据，不得混同。",
             "每个关键结论附 path 与行号（若有），单源或分歧必须显式标注。",
             "gaps 非空时必须说明证据不足，不得宣称完整回答。",
+            "status=ready_for_synthesis 只表示结构完整（有 L2/L3、预算未耗尽），"
+            "不表示证据必然与问题相关；confidence 中低置信/单源/冲突非空时必须降级表述。",
+            "single_source_claims 非空时，相关结论必须标注单源，不得写成领域共识。",
+            "l2_l3_conflicts 非空时，必须列出冲突双方数值与出处，不得取其一。",
+            "evidence_budget.enabled=true 时，truncated=true 的条目只给了前若干字；"
+            "引用越界内容前先用 kb_route/kb_corpus 回读原文。",
+            "引用原文时使用 `path`:start-end 格式（与 evidence.citation 一致），"
+            "便于 kb_verify_answer 机械核验。",
         ],
-        "evidence": evidence,
+        "evidence": shaped_evidence,
+        "evidence_digest": digest,
         "gaps": gaps,
+        "diversity": diversity,
+        "confidence": confidence,
+        "evidence_budget": evidence_meta,
     }
     return result
 
@@ -197,8 +816,293 @@ def selftest():
     chk("多子问题走 agentic", classify_query("定义界面阻抗；列出影响因素")["strategy"] == "agentic")
     chk("确定性规划保留原问题", load_plan(None, "比较 A 与 B")["subqueries"][0] == "比较 A 与 B")
     chk("查询分解有上限", len(load_plan(None, "a；b；c；d；e；f；g", 5)["subqueries"]) <= 5)
+    chk("尾标点不产生重复子查询",
+        load_plan(None, "从 A 到 B 的推理链是什么？")["subqueries"]
+        == ["从 A 到 B 的推理链是什么？"])
+    chk("重复子句去重",
+        len(load_plan(None, "定义 A；定义 A")["subqueries"]) == 2)
+    chk("多跳意图触发图扩展",
+        _graph_decision("从 A 到 B 的推理链", {"subqueries": []}, "auto")[0])
+    chk("普通比较不触发图扩展",
+        not _graph_decision("比较 A 与 B 的容量", {"subqueries": []}, "auto")[0])
+    chk("never 策略不扩展",
+        not _graph_decision("从 A 到 B", {"subqueries": []}, "never")[0])
+    chk("always 策略扩展",
+        _graph_decision("比较 A 与 B", {"subqueries": []}, "always")[0])
+
+    # P0-3 / N7：run 端到端（低预算、bm25、无图；空库也可跑）
+    try:
+        data = run(
+            "什么是固态电解质", max_steps=2,
+            budget={"L1": 1, "L2": 1, "L3": 1},
+            graph_expansion=False, corpus_mode="bm25", corpus_rerank=False,
+            adaptive=False, graph_policy="never", page_mode="bm25")
+        step = (data.get("steps") or [{}])[0]
+        good_run = (
+            bool(data.get("ok")) and len(data.get("steps") or []) == 1
+            and step.get("elapsed_ms") is not None
+            and step.get("retrieval") == "route"
+            and step.get("cache_hit") is False
+            and isinstance(step.get("index_version"), str)
+            and len(step["index_version"]) == 12
+            and (data.get("intent") or {}).get("labels") == []
+            and (data.get("stop") or {}).get("executed_subqueries") == 1
+            and (data.get("stop") or {}).get("reason") == "plan_completed")
+        if not data.get("corpus", {}).get("l3_available", True):
+            good_run = good_run and any(
+                "原文层不可用" in g for g in data.get("gaps") or [])
+    except Exception as exc:  # noqa: BLE001
+        good_run = False
+        print(f"      run 端到端异常：{type(exc).__name__}: {exc}")
+    chk("run 端到端：步级耗时/检索器/索引版本 + stop 子查询计数", good_run)
+
+    # N2：max_steps < 子查询数时必须是 budget 停止并给出 gap
+    try:
+        d2 = run("定义 A；定义 B；定义 C", max_steps=1,
+                 budget={"L1": 1, "L2": 1, "L3": 1},
+                 graph_expansion=False, corpus_mode="bm25",
+                 adaptive=False, graph_policy="never", page_mode="bm25")
+        good_budget = ((d2.get("stop") or {}).get("reason") == "budget"
+                       and (d2.get("stop") or {}).get("plan_budget_hit") is True
+                       and any("达到步骤预算" in g for g in d2.get("gaps") or []))
+    except Exception as exc:  # noqa: BLE001
+        good_budget = False
+        print(f"      N2 预算停止异常：{type(exc).__name__}: {exc}")
+    chk("N2 停止语义：max_steps=1 < 4 个子查询 → budget + gap", good_budget)
+
+    # N2：max_steps = 子查询数（2）→ 全部执行完，不得报 budget
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        plan_path = os.path.join(td, "two.json")
+        with open(plan_path, "w", encoding="utf-8") as f:
+            json.dump({"subqueries": ["定义 A", "定义 B"]}, f)
+        try:
+            d3 = run("定义 A；定义 B", plan_path=plan_path, max_steps=2,
+                     budget={"L1": 1, "L2": 1, "L3": 1},
+                     graph_expansion=False, corpus_mode="bm25",
+                     adaptive=False, graph_policy="never", page_mode="bm25")
+            good_equal = (
+                (d3.get("stop") or {}).get("reason") == "plan_completed"
+                and (d3.get("stop") or {}).get("planned_subqueries") == 2
+                and (d3.get("stop") or {}).get("executed_subqueries") == 2
+                and not any("达到步骤预算" in g for g in d3.get("gaps") or []))
+        except Exception as exc:  # noqa: BLE001
+            good_equal = False
+            print(f"      N2 = 停止语义异常：{type(exc).__name__}: {exc}")
+    chk("N2 停止语义：max_steps=2 = 2 个子查询 → plan_completed 无预算 gap",
+        good_equal)
+
+    # —— P1-1 证据充分性（纯函数，正反例）——
+    ev_ok = [
+        {"layer": "L2", "name": "A", "path": "wiki/sources/A.md"},
+        {"layer": "L2", "name": "B", "path": "wiki/sources/B.md"},
+        {"layer": "L3", "path": "raw/a.md", "line_start": 1, "line_end": 2},
+    ]
+    s_ok = evidence_sufficiency(ev_ok, [{"signal": {"low_confidence": False}}])
+    s_dup = evidence_sufficiency(
+        [ev_ok[0], dict(ev_ok[0]), ev_ok[2]],
+        [{"signal": {"low_confidence": False}}])
+    s_low = evidence_sufficiency(
+        ev_ok, [{"signal": {"low_confidence": True}}])
+    s_no_l3 = evidence_sufficiency(
+        ev_ok[:2], [{"signal": {"low_confidence": False}}])
+    chk("充分性：2 张不同 L2 + L3 + 无低置信 → True",
+        s_ok["sufficient"] and s_ok["l2_sources"] == 2
+        and s_ok["l3_chunks"] == 1)
+    chk("充分性：同名 source 去重后不足 2 张 → False",
+        not s_dup["sufficient"] and s_dup["l2_sources"] == 1)
+    chk("充分性：low_confidence → False", not s_low["sufficient"])
+    chk("充分性：无 L3 → False", not s_no_l3["sufficient"])
+
+    # —— P1-3 单源/冲突（纯函数，正反例）——
+    div_items = [
+        {"layer": "L2", "name": "A", "path": "wiki/sources/A.md",
+         "summary": "在 0.1C 下容量 150 mAh/g"},
+        {"layer": "L2", "name": "B", "path": "wiki/sources/B.md",
+         "summary": "在 5C 下容量 100 mAh/g"},
+        {"layer": "L2", "name": "D", "path": "wiki/sources/D.md",
+         "summary": "在 0.1C 下容量 150 mAh/g"},
+        {"layer": "L3", "source_page": "A", "path": "raw/a.md",
+         "line_start": 1, "line_end": 2,
+         "snippet": "在 0.1C 下容量为 120 mAh/g"},
+        {"layer": "L3", "source_page": "A", "path": "raw/a2.md",
+         "line_start": 1, "line_end": 2,
+         "snippet": "在 0.1C 下容量为 150.1 mAh/g"},
+        {"layer": "L3", "source_page": "B", "path": "raw/b.md",
+         "line_start": 1, "line_end": 2,
+         "snippet": "在 5C 下容量为 100 mAh/g"},
+        {"layer": "L3", "source_page": "C", "path": "raw/c.md",
+         "line_start": 1, "line_end": 2,
+         "snippet": "在 25 °C 下容量为 80 mAh/g"},
+        {"layer": "L3", "source_page": "D", "path": "raw/d.md",
+         "line_start": 1, "line_end": 2,
+         "snippet": "在 5C 下容量为 120 mAh/g"},
+    ]
+    div = evidence_diversity(div_items)
+    sd = div["source_diversity"]
+    conf = div["l2_l3_conflicts"]
+    chk("多样性：L2 3 张 / L3 4 个来源页 / 5 块",
+        sd["l2_cards"] == 3 and sd["l3_source_pages"] == 4
+        and sd["l3_chunks"] == 5)
+    chk("单源：B/C/D 各 1 块，A 有 2 块不计",
+        {x["source_page"] for x in div["single_source_claims"]}
+        == {"B", "C", "D"} and sd["single_source_chunks"] == 3)
+    chk("冲突：A 的 0.1C 150 vs 120 被判冲突",
+        len(conf) == 1 and conf[0]["source_page"] == "A"
+        and conf[0]["unit"] == "mAh/g")
+    chk("互补：D 的 0.1C vs 5C 不判冲突",
+        all(x["source_page"] != "D" for x in conf))
+    chk("容差：A 的 150 vs 150.1 不判冲突",
+        all(x["l3_value"] != "150.1 mAh/g" for x in conf))
+    rng = evidence_diversity([
+        {"layer": "L2", "name": "R", "summary": "在 20C 下 100–105 mAh/g"},
+        {"layer": "L3", "source_page": "R", "snippet": "在 20C 下 84 mAh/g"},
+    ])
+    chk("冲突：区间 100–105 vs 84 不判冲突", not rng["l2_l3_conflicts"])
+    vdiv = evidence_diversity([
+        {"layer": "L2", "name": "V", "summary": "在 5 V 下"},
+        {"layer": "L3", "source_page": "V", "snippet": "在 4.6 V 下"},
+    ])
+    chk("冲突：电压 V 不在白名单，不判冲突", not vdiv["l2_l3_conflicts"])
+
+    # —— P1-1 端到端停止（monkeypatch route，验证三种策略）——
+    import kb_route as R
+    orig_route = R.route
+
+    def _fake_pkg(l2=(), l3=(), low=False):
+        return {"L1": [], "L2": list(l2), "L3": list(l3),
+                "counts": {"L1": 0, "L2": len(l2), "L3": len(l3)},
+                "signal": {"low_confidence": low, "top_score": {}},
+                "page": {"requested": "bm25", "mode": "bm25", "expand": False},
+                "corpus": {"mode": "bm25", "rerank": False}}
+
+    empty = _fake_pkg()
+    full = _fake_pkg(
+        l2=[{"layer": "L2", "name": "A", "path": "wiki/sources/A.md"},
+            {"layer": "L2", "name": "B", "path": "wiki/sources/B.md"}],
+        l3=[{"layer": "L3", "path": "raw/a.md", "line_start": 1, "line_end": 2}])
+    common = dict(max_steps=6, budget={"L1": 1, "L2": 2, "L3": 1},
+                  graph_expansion=False, corpus_mode="bm25",
+                  adaptive=False, graph_policy="never", page_mode="bm25")
+    try:
+        R.route = lambda *a, **kw: empty
+        d_zero = run("定义 A；定义 B", stop_policy="auto",
+                     stop_zero_streak=2, **common)
+        R.route = lambda *a, **kw: full
+        d_suff = run("定义 A；定义 B", stop_policy="auto",
+                     stop_on_sufficient=True, **common)
+        d_off = run("定义 A；定义 B", stop_policy="off", **common)
+    finally:
+        R.route = orig_route
+    chk("停止：连续 2 次零边际 → marginal_zero + 提前停止",
+        (d_zero.get("stop") or {}).get("reason") == "marginal_zero"
+        and (d_zero.get("stop") or {}).get("stopped_early") is True
+        and (d_zero.get("stop") or {}).get("executed_subqueries") == 2
+        and (d_zero.get("stop") or {}).get("remaining_subqueries") == 1
+        and any("提前停止" in w for w in d_zero.get("warnings") or []))
+    chk("停止：证据充分（stop_on_sufficient）→ sufficient_evidence + 提前停止",
+        (d_suff.get("stop") or {}).get("reason") == "sufficient_evidence"
+        and (d_suff.get("stop") or {}).get("stopped_early") is True
+        and (d_suff.get("stop") or {}).get("executed_subqueries") == 1
+        and (d_suff.get("stop") or {}).get("sufficiency", {}).get("l2_sources") == 2)
+    chk("停止：off → 执行完计划，不提前停止",
+        (d_off.get("stop") or {}).get("reason") == "plan_completed"
+        and (d_off.get("stop") or {}).get("stopped_early") is False
+        and (d_off.get("stop") or {}).get("executed_subqueries") == 3)
+
+    # —— P1-2 reflect：请求 / 有效修订计划 / 空修订 / 非法计划 ——
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        good = os.path.join(td, "reflect.json")
+        empty = os.path.join(td, "empty.json")
+        bad = os.path.join(td, "bad.json")
+        with open(good, "w", encoding="utf-8") as f:
+            json.dump({"subqueries": ["补充查询"], "reason": "test"}, f)
+        with open(empty, "w", encoding="utf-8") as f:
+            json.dump({"subqueries": [], "reason": "enough"}, f)
+        with open(bad, "w", encoding="utf-8") as f:
+            json.dump({"subqueries": ["a", "b", "c", "d", "e", "f"]}, f)
+        R.route = lambda *a, **kw: full
+        try:
+            d_req = run("定义 A；定义 B", reflect=True, **common)
+            d_plan = run("定义 A；定义 B", reflect_plan=good, **common)
+            d_empty = run("定义 A；定义 B", reflect_plan=empty, **common)
+            try:
+                run("定义 A；定义 B", reflect_plan=bad, **common)
+                bad_ok = False
+            except ValueError:
+                bad_ok = True
+        finally:
+            R.route = orig_route
+    chk("reflect：返回 reflection_request + reflect_requested",
+        (d_req.get("reflect") or {}).get("reason") == "requested"
+        and (d_req.get("reflection_request") or {}).get("schema_version")
+        == "kb.reflection-request.v1"
+        and (d_req.get("stop") or {}).get("reason") == "reflect_requested")
+    chk("reflect-plan：执行第二遍并记录 kind=reflect",
+        (d_plan.get("reflect") or {}).get("executed") is True
+        and (d_plan.get("reflect") or {}).get("subqueries") == 1
+        and any(s.get("kind") == "reflect" for s in d_plan.get("steps") or []))
+    chk("reflect-plan：空数组表示无需修订",
+        (d_empty.get("reflect") or {}).get("reason") == "no_change"
+        and (d_empty.get("reflect") or {}).get("executed") is False)
+    chk("reflect-plan：超过 5 子查询显式报错", bad_ok)
+    # P1-5：证据预算（分层上限 + L3 按源限流 + 显式截断）
+    fake = [{"layer": "L3", "source_page": f"s{i % 2}", "path": f"p{i}",
+             "line_start": 1, "line_end": 2, "text": "甲" * 1000} for i in range(6)]
+    shaped, meta = shape_evidence(fake, budget_chars=1800, l3_max_per_source=2)
+    chk("证据预算：L3 每源≤2 块", meta["dropped_l3_duplicates"] == 2)
+    chk("证据预算：总字符不超预算",
+        sum(len(str(x.get("text") or "")) for x in shaped) <= 1800)
+    one = [{"layer": "L3", "source_page": "s", "path": "p",
+            "line_start": 1, "line_end": 2, "text": "乙" * 5000}]
+    sh2, _m2 = shape_evidence(one, budget_chars=300, l3_max_per_source=2)
+    chk("证据预算：超长块显式截断",
+        bool(sh2) and sh2[0].get("truncated") is True
+        and len(sh2[0]["text"]) <= 300)
+    off, m0 = shape_evidence(fake, budget_chars=0)
+    chk("证据预算：0=不限且不虚报", len(off) == len(fake)
+        and m0["enabled"] is False)
     print(f"SELFTEST {'PASSED' if not fail else 'FAILED'}: {ok}/{ok + fail}")
     return 0 if not fail else 1
+
+
+def _serve_ask(args):
+    """--json 时优先走常驻服务（warm + 签名缓存）；连接失败返回 None 并回退本地。"""
+    import urllib.parse
+    import urllib.request
+    port = int(os.environ.get("MATSCI_SERVE_PORT") or 8791)
+    qs = urllib.parse.urlencode({
+        "q": args.query, "strategy": "agentic",
+        "max_steps": args.max_steps, "budget": args.budget or "",
+        "no_graph": "1" if args.no_graph else "0",
+        "corpus_mode": args.corpus_mode,
+        "corpus_rerank": "1" if args.corpus_rerank else "0",
+        "adaptive": "0" if args.no_adaptive else "1",
+        "graph_policy": args.graph_policy,
+        "page_mode": args.page_mode,
+        "page_expand": "1" if args.page_expand else "0",
+        "stop_policy": args.stop_policy,
+        "stop_zero_streak": args.stop_zero_streak,
+        "stop_min_sources": args.stop_min_sources,
+        "stop_on_sufficient": "1" if args.stop_on_sufficient else "0",
+        "reflect": "1" if args.reflect else "0",
+        "evidence_budget": args.evidence_budget,
+    })
+    try:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/ask?{qs}", timeout=300) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[i] 常驻服务不可用（{type(exc).__name__}），回退进程内 Agentic；"
+              "首次 hybrid_rerank 可能冷加载模型。可先 "
+              "`python tools/kb.py serve start --warm`", file=sys.stderr)
+        return None
+    if isinstance(data, dict) and data.get("error"):
+        print(f"[i] 常驻服务返回错误：{data.get('error')}；回退进程内 Agentic",
+              file=sys.stderr)
+        return None
+    return data
 
 
 def main():
@@ -208,6 +1112,34 @@ def main():
     ap.add_argument("--max-steps", type=int, default=6)
     ap.add_argument("--budget", default="", help="L1,L2,L3，如 4,5,6")
     ap.add_argument("--no-graph", action="store_true")
+    ap.add_argument("--graph-policy", choices=["auto", "always", "never"],
+                    default="auto", help="图扩展开关策略（默认 auto）")
+    ap.add_argument("--no-adaptive", action="store_true",
+                    help="关闭按查询意图调整检索预算")
+    ap.add_argument("--corpus-mode", choices=["bm25", "dense", "hybrid", "hybrid_rerank"],
+                    default="hybrid_rerank")
+    ap.add_argument("--corpus-rerank", action="store_true")
+    ap.add_argument("--page-mode", choices=["auto", "auto_fast", "bm25", "dense", "hybrid_rrf", "hybrid"],
+                    default="auto", help="L1/L2 页面召回模式（默认 auto）")
+    ap.add_argument("--page-expand", action="store_true",
+                    help="L1/L2 也启用中文→英文学术术语扩展")
+    ap.add_argument("--stop-policy", choices=["auto", "off"], default="auto",
+                    help="自适应停止策略（auto=边际/充分性；off=执行完计划）")
+    ap.add_argument("--stop-zero-streak", type=int, default=2,
+                    help="连续 new_evidence==0 多少次后停止（默认 2）")
+    ap.add_argument("--stop-min-sources", type=int, default=2,
+                    help="充分性判定所需的 L2 不同来源卡数（默认 2）")
+    ap.add_argument("--stop-on-sufficient", action="store_true",
+                    help="证据充分时提前停止（opt-in：gold v3 步数 2.37→1.33、"
+                         "MRR −0.0006；默认关）")
+    ap.add_argument("--reflect", action="store_true",
+                    help="返回 reflection_request（不调用厂商 API，由调用方生成修订计划）")
+    ap.add_argument("--reflect-plan", default="",
+                    help="外部修订计划 JSON（≤5 子查询；空数组表示无需修订）")
+    ap.add_argument("--evidence-budget", type=int, default=36000,
+                    help="synthesis 证据字符预算（L1:L2:L3=1:2:3；0=不限，默认 36000）")
+    ap.add_argument("--no-server", action="store_true",
+                    help="跳过常驻服务，强制进程内执行")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
@@ -215,13 +1147,38 @@ def main():
         return selftest()
     if not args.query:
         ap.error("query 不能为空（--selftest 除外）")
+    if (args.json and not args.no_server
+            and not args.plan and not args.reflect_plan):
+        served = _serve_ask(args)
+        if served is not None:
+            if (served.get("evidence_budget", {}).get("enabled")
+                    and served.pop("evidence", None) is not None):
+                served["evidence_note"] = (
+                    "分层证据见 synthesis_request.evidence（已按 evidence_budget 裁剪）；"
+                    "需要未裁剪原文请用 --evidence-budget 0 或 kb_route / kb_corpus。")
+            print(K.json_dumps(served, ensure_ascii=False, indent=1))
+            return 0 if served.get("ok", True) else 1
     try:
         data = run(args.query, plan_path=args.plan or None, max_steps=args.max_steps,
-                   budget=K.parse_budget(args.budget), graph_expansion=not args.no_graph)
+                   budget=K.parse_budget(args.budget), graph_expansion=not args.no_graph,
+                   corpus_mode=args.corpus_mode, corpus_rerank=args.corpus_rerank,
+                   adaptive=not args.no_adaptive, graph_policy=args.graph_policy,
+                   page_mode=args.page_mode, page_expand=args.page_expand,
+                   stop_policy=args.stop_policy,
+                   stop_zero_streak=args.stop_zero_streak,
+                   stop_min_sources=args.stop_min_sources,
+                   stop_on_sufficient=args.stop_on_sufficient,
+                   reflect=args.reflect,
+                   reflect_plan=args.reflect_plan or None,
+                   evidence_budget=args.evidence_budget)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(K.json_dumps({"schema_version": SCHEMA_VERSION, "ok": False,
                           "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
+    if data.get("evidence_budget", {}).get("enabled") and data.pop("evidence", None) is not None:
+        data["evidence_note"] = ("分层证据见 synthesis_request.evidence（已按 "
+                                 "evidence_budget 裁剪）；需要未裁剪原文请用 --evidence-budget 0 "
+                                 "或 kb_route / kb_corpus。")
     print(K.json_dumps(data, ensure_ascii=False, indent=1))
     return 0 if data["ok"] else 1
 
