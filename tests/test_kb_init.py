@@ -48,6 +48,17 @@ class TestKbInit(unittest.TestCase):
             self.assertTrue((pathlib.Path(td) / ".obsidian" / "app.json").is_file())
             self.assertGreaterEqual(len(list(pathlib.Path(td).rglob("*.base"))), 4)
 
+    def test_doctor_passes_without_optional_dense_index(self):
+        with tempfile.TemporaryDirectory() as td:
+            init = run_init("--target", td)
+            self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+            doctor = subprocess.run(
+                [PY, str(pathlib.Path(td) / "tools" / "kb.py"), "--doctor"],
+                cwd=td, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", env=ENV, timeout=120)
+            self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+            self.assertIn("块级稠密索引未建（语义层可选", doctor.stdout)
+
     def test_idempotent_rerun(self):
         with tempfile.TemporaryDirectory() as td:
             self.assertEqual(run_init("--target", td).returncode, 0)

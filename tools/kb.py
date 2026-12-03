@@ -440,9 +440,9 @@ def doctor(port, check_reranker=False, allow_download=False):
                       "重建：python tools/kb.py index chunk-embed")
                 ok = False
         else:
-            print("  [FAIL] 块级稠密索引缺失；L3 默认 hybrid_rerank 需要它："
-                  "python tools/kb.py index chunk-embed")
-            ok = False
+            print("  [--] 块级稠密索引未建（语义层可选：BM25 检索不受影响；"
+                  "L3 dense/hybrid 需先运行 python tools/kb.py index corpus，"
+                  "再运行 python tools/kb.py index chunk-embed）")
     except Exception as exc:  # noqa: BLE001
         print(f"  [FAIL] 块级稠密：{exc}")
         ok = False

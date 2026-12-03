@@ -292,6 +292,11 @@ class TestExport(unittest.TestCase):
         self.assertNotIn("[FAIL] 嵌入索引不存在", t)
         # 嵌入存在但陈旧仍须 FAIL（freshness 判据不被削弱）。
         self.assertIn("嵌入覆盖：缺失", t)
+        # 块级 dense 同属可选语义层：空库/核心依赖环境缺失时只提示，
+        # 但已建立索引后的新鲜度门禁不能放宽。
+        self.assertIn("块级稠密索引未建（语义层可选", t)
+        self.assertNotIn("[FAIL] 块级稠密索引缺失", t)
+        self.assertIn("块级稠密不新鲜", t)
 
     def test_corpus_freshness_empty_corpus_is_ok(self):
         """corpus meta 缺失且无原文文件 ⇒ 空语料合法（ok=True）；
